@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wim07101993/quego"
+rust-version = "1.90"
+
+[workspace.dependencies]
+quego-core = { path = "crates/quego-core", version = "0.1.0" }
+quego-backend-cpal = { path = "crates/quego-backend-cpal", version = "0.1.0" }
+quego-app = { path = "crates/quego-app", version = "0.1.0" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+crossbeam-channel = "0.5"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,25 @@
+[package]
+name = "quego-tui"
+description = "Quego terminal frontend (ratatui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "quego-tui"
+path = "src/main.rs"
+
+[features]
+default = []
+jack = ["quego-app/jack"]
+
+[dependencies]
+quego-core.workspace = true
+quego-app.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+# crossterm is used through ratatui's re-export so the versions cannot drift apart.
+ratatui = "0.30"

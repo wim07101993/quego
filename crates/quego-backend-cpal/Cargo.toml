@@ -1,0 +1,22 @@
+[package]
+name = "quego-backend-cpal"
+description = "cpal-based audio backend for Quego (ALSA/PipeWire/JACK/CoreAudio/WASAPI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# JACK host support. Requires libjack development headers at build time.
+jack = ["cpal/jack"]
+pipewire = ["cpal/pipewire"]
+pulseaudio = ["cpal/pulseaudio"]
+realtime = ["cpal/realtime"]
+
+[dependencies]
+quego-core.workspace = true
+cpal = "0.18"
+log.workspace = true
+thiserror.workspace = true

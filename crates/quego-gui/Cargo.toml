@@ -1,0 +1,27 @@
+[package]
+name = "quego-gui"
+description = "Quego graphical frontend (egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "quego"
+path = "src/main.rs"
+
+[features]
+default = []
+jack = ["quego-app/jack"]
+
+[dependencies]
+quego-core.workspace = true
+quego-app.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+eframe = "0.35"
+egui = "0.35"
+egui_extras = "0.35"
+rfd = "0.15"

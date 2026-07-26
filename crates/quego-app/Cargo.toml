@@ -1,0 +1,25 @@
+[package]
+name = "quego-app"
+description = "Shared application layer for Quego frontends: CLI, backend selection, session wiring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["cpal-backend"]
+cpal-backend = ["dep:quego-backend-cpal"]
+jack = ["quego-backend-cpal?/jack"]
+
+[dependencies]
+quego-core.workspace = true
+quego-backend-cpal = { workspace = true, optional = true }
+anyhow.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[dev-dependencies]
+# The end-to-end tests drive the real backend directly.
+quego-backend-cpal.workspace = true
