@@ -5,10 +5,13 @@ use std::path::PathBuf;
 use quego_app::{Session, open_show_into};
 use quego_core::controller::{NormalizeTarget, NoticeLevel};
 use quego_core::protocol::PlaybackId;
-use quego_core::show::{ControlAction, Cue, CueId, FadeSpec};
+use quego_core::show::{Cue, CueId, FadeSpec};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::field::Field;
+
+mod actions;
+mod prompts;
 
 /// How quickly the meters fall back, per redraw. Chosen so a peak stays readable for a
 /// moment without lagging behind the audio.
@@ -263,7 +266,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('s') => self.save(),
-                KeyCode::Char('o') if self.editable() => self.begin_open(),
+                KeyCode::Char('o') => self.begin_open(),
                 KeyCode::Char('q') | KeyCode::Char('c') => self.begin_quit(),
                 _ => {}
             }
@@ -300,17 +303,17 @@ impl App {
             KeyCode::Char('m') => self.toggle_mode(),
 
             // -- editing, all of it off limits while the show is running ------------
-            KeyCode::Char('i') if self.editable() => self.toggle_inspector(),
-            KeyCode::Char('a') if self.editable() => self.toggle_arm(),
-            KeyCode::Char('N') if self.editable() => self.normalize_selected(),
-            KeyCode::Char('M') if self.editable() => self.normalize_all(),
-            KeyCode::Char('t') if self.editable() => self.cycle_normalize_target(),
-            KeyCode::Char('d') if self.editable() => self.duplicate(),
-            KeyCode::Char('D') if self.editable() => self.begin_delete(),
-            KeyCode::Char('n') if self.editable() => self.begin_add_cue(),
-            KeyCode::Char('c') if self.editable() => self.add_control_cue(),
-            KeyCode::Char('J') if self.editable() => self.reorder(1),
-            KeyCode::Char('K') if self.editable() => self.reorder(-1),
+            KeyCode::Char('i') => self.toggle_inspector(),
+            KeyCode::Char('a') => self.toggle_arm(),
+            KeyCode::Char('N') => self.normalize_selected(),
+            KeyCode::Char('M') => self.normalize_all(),
+            KeyCode::Char('t') => self.cycle_normalize_target(),
+            KeyCode::Char('d') => self.duplicate(),
+            KeyCode::Char('D') => self.begin_delete(),
+            KeyCode::Char('n') => self.begin_add_cue(),
+            KeyCode::Char('c') => self.add_control_cue(),
+            KeyCode::Char('J') => self.reorder(1),
+            KeyCode::Char('K') => self.reorder(-1),
             KeyCode::Char('h') | KeyCode::Left => self.adjust(-1),
             KeyCode::Char('l') | KeyCode::Right => self.adjust(1),
             KeyCode::Char('-') | KeyCode::Char('_') => self.nudge_gain(-GAIN_STEP),
@@ -321,7 +324,7 @@ impl App {
             // -- session ------------------------------------------------------------
             KeyCode::Char('w') => self.save(),
             KeyCode::Char('W') => self.begin_save_as(),
-            KeyCode::Char('o') if self.editable() => self.begin_open(),
+            KeyCode::Char('o') => self.begin_open(),
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char('q') => self.begin_quit(),
             KeyCode::Esc if self.inspector => {
@@ -329,590 +332,6 @@ impl App {
                 self.focus = Focus::Cues;
             }
             _ => {}
-        }
-    }
-
-    // -- transport ---------------------------------------------------------------------
-
-    /// Fire the cue at the playhead.
-    fn go(&mut self) {
-        if let Err(error) = self.session.controller.go() {
-            self.session
-                .controller
-                .notify(NoticeLevel::Warning, error.to_string());
-        }
-    }
-
-    /// Fire the cue under the cursor without moving the playhead.
-    fn fire_selected(&mut self) {
-        let Some(id) = self.selected_cue_id() else {
-            return;
-        };
-        if let Err(error) = self.session.controller.fire(id) {
-            self.session
-                .controller
-                .notify(NoticeLevel::Warning, error.to_string());
-        }
-    }
-
-    /// Stop whatever the focused pane points at.
-    fn stop_selected(&mut self) {
-        match self.focus {
-            Focus::Transport => {
-                if let Some(playback) = self.selected_playback() {
-                    self.session.controller.stop_playback(playback);
-                }
-            }
-            _ => {
-                if let Some(id) = self.selected_cue_id() {
-                    let fade = self
-                        .session
-                        .controller
-                        .cue(id)
-                        .and_then(|cue| cue.audio_params())
-                        .map(|audio| audio.fade_out)
-                        .unwrap_or_else(FadeSpec::instant);
-                    self.session.controller.stop_cue(id, fade);
-                }
-            }
-        }
-    }
-
-    // -- navigation --------------------------------------------------------------------
-
-    /// Move the cursor in the focused list.
-    fn move_cursor(&mut self, delta: i32) {
-        match self.focus {
-            Focus::Cues => {
-                let len = self.session.controller.cues().len();
-                self.cursor = shift(self.cursor, delta, len);
-            }
-            Focus::Transport => {
-                let len = self.session.controller.active_count();
-                self.transport_cursor = shift(self.transport_cursor, delta, len);
-            }
-            Focus::Inspector => {
-                let len = self.inspector_fields().len();
-                self.inspector_field = shift(self.inspector_field, delta, len);
-            }
-        }
-    }
-
-    /// Jump to the start or end of the focused list.
-    fn jump_cursor(&mut self, to_start: bool) {
-        match self.focus {
-            Focus::Cues => {
-                let len = self.session.controller.cues().len();
-                self.cursor = if to_start { 0 } else { len.saturating_sub(1) };
-            }
-            Focus::Transport => {
-                let len = self.session.controller.active_count();
-                self.transport_cursor = if to_start { 0 } else { len.saturating_sub(1) };
-            }
-            Focus::Inspector => {
-                let len = self.inspector_fields().len();
-                self.inspector_field = if to_start { 0 } else { len.saturating_sub(1) };
-            }
-        }
-    }
-
-    /// Move the keyboard to the next visible pane.
-    fn cycle_focus(&mut self) {
-        let has_transport = self.session.controller.active_count() > 0;
-        self.focus = match self.focus {
-            Focus::Cues if has_transport => Focus::Transport,
-            Focus::Cues if self.inspector => Focus::Inspector,
-            Focus::Cues => Focus::Cues,
-            Focus::Transport if self.inspector => Focus::Inspector,
-            Focus::Transport => Focus::Cues,
-            Focus::Inspector => Focus::Cues,
-        };
-    }
-
-    /// Show or hide the inspector.
-    fn toggle_inspector(&mut self) {
-        if self.session.controller.cues().is_empty() {
-            return;
-        }
-        self.inspector = !self.inspector;
-        self.focus = if self.inspector {
-            Focus::Inspector
-        } else {
-            Focus::Cues
-        };
-    }
-
-    // -- editing -----------------------------------------------------------------------
-
-    /// Enter, in whichever pane has the keyboard.
-    fn activate(&mut self) {
-        match self.focus {
-            Focus::Cues => self.toggle_inspector(),
-            Focus::Transport => {
-                if let Some(playback) = self.selected_playback() {
-                    self.session.controller.toggle_pause(playback);
-                }
-            }
-            Focus::Inspector => self.edit_field(),
-        }
-    }
-
-    /// Edit or step the selected inspector field.
-    fn edit_field(&mut self) {
-        let field = self.selected_field();
-        let Some(cue) = self.selected_cue() else {
-            return;
-        };
-        match field.kind() {
-            crate::field::FieldKind::Text => {
-                let current = field.edit_value(cue);
-                self.prompt = Some(Prompt::text(
-                    PromptKind::EditField(field),
-                    field.label(),
-                    current,
-                    field.hint(),
-                ));
-            }
-            // Toggles and cycles change in place; typing at them would be busywork.
-            _ => self.adjust(1),
-        }
-    }
-
-    /// Left/right, in whichever pane has the keyboard.
-    fn adjust(&mut self, delta: i32) {
-        match self.focus {
-            Focus::Inspector => {
-                let field = self.selected_field();
-                let Some(id) = self.selected_cue_id() else {
-                    return;
-                };
-                // Volume is the one field where the arrows nudge rather than cycle, since
-                // that is what an operator reaches for during a level check.
-                if field == Field::Gain {
-                    self.nudge_gain(delta as f32 * GAIN_STEP);
-                    return;
-                }
-                self.session.controller.edit_cue(id, |cue| {
-                    field.cycle(cue, delta);
-                });
-                self.push_live_gain(id);
-            }
-            Focus::Transport => {
-                if let Some(playback) = self.selected_playback() {
-                    self.session
-                        .controller
-                        .seek_relative(playback, delta as f64 * 5.0);
-                }
-            }
-            Focus::Cues => self.nudge_gain(delta as f32 * GAIN_STEP),
-        }
-    }
-
-    /// Change the selected cue's level, and anything it is already playing.
-    fn nudge_gain(&mut self, delta: f32) {
-        let Some(id) = self.selected_cue_id() else {
-            return;
-        };
-        let current = self
-            .session
-            .controller
-            .cue(id)
-            .and_then(|cue| cue.audio_params())
-            .map(|audio| audio.gain_db)
-            .unwrap_or(0.0);
-        let next = (current + delta).clamp(-60.0, 12.0);
-        self.session.controller.set_cue_gain_db(id, next);
-    }
-
-    /// Push a cue's stored gain to its live playbacks, after an edit that may have changed it.
-    fn push_live_gain(&mut self, id: CueId) {
-        let gain = self
-            .session
-            .controller
-            .cue(id)
-            .and_then(|cue| cue.audio_params())
-            .map(|audio| audio.gain_db);
-        if let Some(gain) = gain {
-            self.session.controller.set_cue_gain_db(id, gain);
-        }
-    }
-
-    /// Change the master level.
-    fn nudge_master(&mut self, delta: f32) {
-        let next = (self.session.controller.master_gain_db() + delta).clamp(-60.0, 12.0);
-        self.session
-            .controller
-            .set_master_gain_db(next, FadeSpec::instant());
-    }
-
-    /// Normalise the selected cue's volume to the current target.
-    fn normalize_selected(&mut self) {
-        let Some(id) = self.selected_cue_id() else {
-            return;
-        };
-        let target = self.normalize_target;
-        match self.session.controller.normalize_cue(id, target) {
-            Some(outcome) => {
-                let number = self
-                    .session
-                    .controller
-                    .cue(id)
-                    .map(|cue| cue.number.clone())
-                    .unwrap_or_default();
-                self.session.controller.notify(
-                    NoticeLevel::Info,
-                    format!(
-                        "Cue {number} normalised to {:+.1} dB ({:+.1} dB)",
-                        outcome.gain_db,
-                        outcome.change_db()
-                    ),
-                );
-            }
-            None => self.session.controller.notify(
-                NoticeLevel::Warning,
-                "Nothing to normalise: the cue is silent or its audio is not loaded",
-            ),
-        }
-    }
-
-    /// Normalise every cue in the show.
-    fn normalize_all(&mut self) {
-        let target = self.normalize_target;
-        self.session.controller.normalize_all(target);
-    }
-
-    /// Step through the normalisation targets.
-    fn cycle_normalize_target(&mut self) {
-        const TARGETS: [NormalizeTarget; 5] = [
-            NormalizeTarget::Rms(-24.0),
-            NormalizeTarget::Rms(-20.0),
-            NormalizeTarget::Rms(-18.0),
-            NormalizeTarget::Rms(-14.0),
-            NormalizeTarget::Peak(-1.0),
-        ];
-        let index = TARGETS
-            .iter()
-            .position(|t| *t == self.normalize_target)
-            .unwrap_or(0);
-        self.normalize_target = TARGETS[(index + 1) % TARGETS.len()];
-        let label = self.normalize_target_label();
-        self.session
-            .controller
-            .notify(NoticeLevel::Info, format!("Normalise target: {label}"));
-    }
-
-    /// How the current normalisation target reads in the interface.
-    pub fn normalize_target_label(&self) -> String {
-        match self.normalize_target {
-            NormalizeTarget::Peak(db) => format!("peak {db:.0} dBFS"),
-            NormalizeTarget::Rms(db) => format!("loudness {db:.0} dB"),
-        }
-    }
-
-    /// Arm or disarm the selected cue.
-    fn toggle_arm(&mut self) {
-        if let Some(id) = self.selected_cue_id() {
-            self.session.controller.edit_cue(id, |cue| {
-                cue.armed = !cue.armed;
-            });
-        }
-    }
-
-    /// Copy the selected cue.
-    fn duplicate(&mut self) {
-        if let Some(id) = self.selected_cue_id()
-            && self.session.controller.duplicate_cue(id).is_some()
-        {
-            self.cursor += 1;
-        }
-    }
-
-    /// Move the selected cue up or down the list.
-    fn reorder(&mut self, delta: i32) {
-        let len = self.session.controller.cues().len();
-        if len < 2 {
-            return;
-        }
-        let target = self.cursor as i32 + delta;
-        if target < 0 || target >= len as i32 {
-            return;
-        }
-        if self
-            .session
-            .controller
-            .move_cue(self.cursor, target as usize)
-        {
-            self.cursor = target as usize;
-        }
-    }
-
-    // -- prompts -----------------------------------------------------------------------
-
-    /// Ask for a filename and save.
-    fn begin_save_as(&mut self) {
-        let current = self
-            .session
-            .controller
-            .show_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        self.prompt = Some(Prompt::text(
-            PromptKind::SaveAs,
-            "Save show as",
-            current,
-            "the .quego extension is added if you leave it off",
-        ));
-    }
-
-    /// Ask for a show to open.
-    fn begin_open(&mut self) {
-        self.prompt = Some(Prompt::text(
-            PromptKind::OpenShow,
-            "Open show",
-            String::new(),
-            "path to a .quego file",
-        ));
-    }
-
-    /// Ask for an audio file to add.
-    /// Find the cue a typed target refers to.
-    ///
-    /// Blank means "everything playing". Otherwise the input is a cue number, matched
-    /// case-insensitively so that `7a` finds `7A`.
-    fn resolve_target(&self, input: &str) -> Result<Option<CueId>, String> {
-        let input = input.trim();
-        if input.is_empty() {
-            return Ok(None);
-        }
-        let selected = self.selected_cue_id();
-        self.session
-            .controller
-            .cues()
-            .iter()
-            .find(|cue| cue.number.trim().eq_ignore_ascii_case(input))
-            .map(|cue| Some(cue.id))
-            .ok_or_else(|| format!("no cue is numbered {input:?}"))
-            .and_then(|target| {
-                if target == selected {
-                    Err("a control cue cannot target itself".to_string())
-                } else {
-                    Ok(target)
-                }
-            })
-    }
-
-    /// Add a Stop cue aimed at the cue under the cursor.
-    ///
-    /// Stop is the action a control cue is wanted for most often; the action and target are
-    /// then cycled in the inspector like any other field.
-    fn add_control_cue(&mut self) {
-        let target = self.selected_cue_id();
-        let id = self
-            .session
-            .controller
-            .add_cue(Cue::control(ControlAction::Stop, target));
-        if let Some(index) = self.session.controller.show().index_of(id) {
-            self.cursor = index;
-        }
-    }
-
-    fn begin_add_cue(&mut self) {
-        self.prompt = Some(Prompt::text(
-            PromptKind::AddCue,
-            "Add audio cue",
-            String::new(),
-            "path to an audio file",
-        ));
-    }
-
-    /// Confirm before deleting.
-    fn begin_delete(&mut self) {
-        let Some(cue) = self.selected_cue() else {
-            return;
-        };
-        let title = format!("Delete cue {} \"{}\"?", cue.number, cue.display_name());
-        let id = cue.id;
-        self.prompt = Some(Prompt::confirm(PromptKind::ConfirmDelete(id), title));
-    }
-
-    /// Leave, asking first if there is unsaved work.
-    fn begin_quit(&mut self) {
-        if self.session.controller.is_dirty() {
-            self.prompt = Some(Prompt::confirm(
-                PromptKind::ConfirmQuit,
-                "Quit without saving? Changes will be lost.",
-            ));
-        } else {
-            self.should_quit = true;
-        }
-    }
-
-    /// Save, asking for a filename if the show has never been saved.
-    fn save(&mut self) {
-        if self.session.controller.show_path().is_none() {
-            self.begin_save_as();
-            return;
-        }
-        // Record the open device so the show comes back on the same rig.
-        self.session.remember_output();
-        if let Err(error) = self.session.controller.save() {
-            self.session
-                .controller
-                .notify(NoticeLevel::Error, error.to_string());
-        }
-    }
-
-    /// Handle a key while a prompt is up.
-    fn prompt_key(&mut self, key: KeyEvent) {
-        let Some(prompt) = self.prompt.as_mut() else {
-            return;
-        };
-
-        if prompt.is_confirm() {
-            match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    let kind = prompt.kind.clone();
-                    self.prompt = None;
-                    self.confirm(kind);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.prompt = None,
-                _ => {}
-            }
-            return;
-        }
-
-        match key.code {
-            KeyCode::Esc => self.prompt = None,
-            KeyCode::Enter => {
-                let kind = prompt.kind.clone();
-                let input = prompt.input.clone();
-                match self.submit(kind, &input) {
-                    Ok(()) => self.prompt = None,
-                    // Keep the prompt up with the reason, so a typo can be corrected
-                    // rather than retyped.
-                    Err(message) => {
-                        if let Some(prompt) = self.prompt.as_mut() {
-                            prompt.error = Some(message);
-                        }
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                prompt.input.pop();
-                prompt.error = None;
-            }
-            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl-U clears the line, as in a shell.
-                if c == 'u' {
-                    prompt.input.clear();
-                    prompt.error = None;
-                }
-            }
-            KeyCode::Char(c) => {
-                prompt.input.push(c);
-                prompt.error = None;
-            }
-            _ => {}
-        }
-    }
-
-    /// Act on a confirmed yes/no prompt.
-    fn confirm(&mut self, kind: PromptKind) {
-        match kind {
-            PromptKind::ConfirmQuit => self.should_quit = true,
-            PromptKind::ConfirmDelete(id) => {
-                self.session.controller.remove_cue(id);
-                self.session.controller.prune_clips();
-                let len = self.session.controller.cues().len();
-                self.cursor = self.cursor.min(len.saturating_sub(1));
-                if len == 0 {
-                    self.inspector = false;
-                    self.focus = Focus::Cues;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Act on a submitted text prompt, returning a message if the input will not do.
-    fn submit(&mut self, kind: PromptKind, input: &str) -> Result<(), String> {
-        match kind {
-            PromptKind::SaveAs => {
-                let path = PathBuf::from(input.trim());
-                if path.as_os_str().is_empty() {
-                    return Err("a filename is needed".to_string());
-                }
-                self.session.remember_output();
-                self.session
-                    .controller
-                    .save_as(path)
-                    .map_err(|error| error.to_string())
-            }
-            PromptKind::OpenShow => {
-                let path = PathBuf::from(input.trim());
-                if path.as_os_str().is_empty() {
-                    return Err("a filename is needed".to_string());
-                }
-                if !open_show_into(&mut self.session.controller, &path) {
-                    return Err(format!("cannot open {}", path.display()));
-                }
-                self.cursor = 0;
-                self.inspector = false;
-                self.focus = Focus::Cues;
-                Ok(())
-            }
-            PromptKind::AddCue => {
-                let path = PathBuf::from(input.trim());
-                if path.as_os_str().is_empty() {
-                    return Err("a filename is needed".to_string());
-                }
-                if !path.exists() {
-                    return Err(format!("{} does not exist", path.display()));
-                }
-                let id = self.session.controller.add_audio_cue(&path);
-                if let Some(error) = self.session.controller.cue_error(id) {
-                    // The cue is kept so the path can be corrected in the inspector.
-                    return Err(error.to_string());
-                }
-                self.cursor = self.session.controller.cues().len().saturating_sub(1);
-                Ok(())
-            }
-            PromptKind::EditField(Field::ControlTarget) => {
-                let Some(id) = self.selected_cue_id() else {
-                    return Err("no cue is selected".to_string());
-                };
-                let target = self.resolve_target(input)?;
-                self.session.controller.edit_cue(id, |cue| {
-                    if let Some(control) = cue.control_params_mut() {
-                        control.target = target;
-                    }
-                });
-                Ok(())
-            }
-            PromptKind::EditField(field) => {
-                let Some(id) = self.selected_cue_id() else {
-                    return Err("no cue is selected".to_string());
-                };
-                let result = self
-                    .session
-                    .controller
-                    .edit_cue(id, |cue| field.apply(cue, input))
-                    .unwrap_or_else(|| Err("no cue is selected".to_string()));
-                if result.is_ok() {
-                    self.push_live_gain(id);
-                }
-                result
-            }
-            PromptKind::ConfirmQuit | PromptKind::ConfirmDelete(_) => Ok(()),
-        }
-    }
-
-    /// A one-line hint for the status bar, describing what the focused pane does.
-    pub fn focus_hint(&self) -> &'static str {
-        match self.focus {
-            Focus::Cues => "space GO · f fire · s stop · i inspect · ? help",
-            Focus::Transport => "Enter pause · s stop · ←/→ seek · Tab back to cues",
-            Focus::Inspector => "j/k field · Enter edit · h/l change · Esc close",
         }
     }
 }
@@ -931,39 +350,8 @@ mod tests {
     use super::*;
     use quego_app::{BackendKind, SessionArgs};
     use quego_core::protocol::VoicePhase;
-    use std::io::Write;
-
-    fn write_wav(path: &std::path::Path, seconds: f64) {
-        write_wav_amplitude(path, seconds, 12_000);
-    }
-
-    /// Write a square wave at an exact amplitude, so levels are known.
-    fn write_wav_amplitude(path: &std::path::Path, seconds: f64, amplitude: i16) {
-        let rate = 48_000u32;
-        let frames = (seconds * rate as f64) as usize;
-        let mut file = std::fs::File::create(path).unwrap();
-        let data_len = (frames * 2) as u32;
-        file.write_all(b"RIFF").unwrap();
-        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        file.write_all(b"WAVEfmt ").unwrap();
-        file.write_all(&16u32.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&rate.to_le_bytes()).unwrap();
-        file.write_all(&(rate * 2).to_le_bytes()).unwrap();
-        file.write_all(&2u16.to_le_bytes()).unwrap();
-        file.write_all(&16u16.to_le_bytes()).unwrap();
-        file.write_all(b"data").unwrap();
-        file.write_all(&data_len.to_le_bytes()).unwrap();
-        for _frame in 0..frames {
-            let sample = if _frame % 2 == 0 {
-                amplitude
-            } else {
-                -amplitude
-            };
-            file.write_all(&sample.to_le_bytes()).unwrap();
-        }
-    }
+    use quego_core::show::ControlAction;
+    use quego_test_support::{write_cue_wav, write_square};
 
     fn workspace(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("quego-tui-{name}"));
@@ -981,7 +369,7 @@ mod tests {
         let mut app = App::new(session);
         for index in 0..count {
             let path = dir.join(format!("cue{index}.wav"));
-            write_wav(&path, 1.0);
+            write_cue_wav(&path, 1.0);
             app.session.controller.add_audio_cue(&path);
         }
         (app, dir)
@@ -1236,7 +624,7 @@ mod tests {
         let (mut app, dir) = app("normalize-silent-key", 1);
         // Replace the cue's file with silence.
         let silent = dir.join("silent.wav");
-        write_wav_amplitude(&silent, 0.3, 0);
+        write_square(&silent, 0.3, 48_000, 0);
         let id = app.session.controller.cues()[0].id;
         app.session.controller.edit_cue(id, |cue| {
             cue.audio_params_mut().unwrap().path = silent.clone();
@@ -1358,6 +746,50 @@ mod tests {
             .controller
             .active_count()
             == 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every editing action, checked in one place.
+    ///
+    /// The graphical frontend's lock leaked once because a button called an action directly
+    /// and walked past a greyed-out menu entry. The guards live in the actions here for the
+    /// same reason, and listing them means a new one has to be added to this test.
+    #[test]
+    fn show_mode_locks_every_editing_action() {
+        let (mut app, dir) = app("tui-lock-all", 3);
+        let before: Vec<Cue> = app.session.controller.cues().to_vec();
+        app.cursor = 1;
+        app.mode = Mode::Show;
+
+        app.toggle_inspector();
+        app.toggle_arm();
+        app.normalize_selected();
+        app.normalize_all();
+        app.cycle_normalize_target();
+        app.duplicate();
+        app.reorder(1);
+        app.add_control_cue();
+        app.begin_add_cue();
+        app.begin_delete();
+        app.begin_open();
+
+        assert_eq!(
+            app.session.controller.cues(),
+            before.as_slice(),
+            "no editing action may change the show while it is running"
+        );
+        assert!(!app.inspector, "the inspector is an editing tool");
+        assert!(app.prompt.is_none(), "and no editing prompt may open");
+
+        // Non-vacuity: the same calls do bite in edit mode.
+        app.mode = Mode::Edit;
+        app.duplicate();
+        assert_eq!(
+            app.session.controller.cues().len(),
+            4,
+            "editing should work again, or this test proves nothing"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1793,7 +1225,7 @@ mod tests {
     fn adding_a_real_file_selects_the_new_cue() {
         let (mut app, dir) = app("add-real", 1);
         let extra = dir.join("extra.wav");
-        write_wav(&extra, 0.5);
+        write_cue_wav(&extra, 0.5);
 
         press_char(&mut app, 'n');
         type_text(&mut app, &extra.display().to_string());

@@ -11,6 +11,7 @@ rust-version.workspace = true
 default = ["cpal-backend"]
 cpal-backend = ["dep:quego-backend-cpal"]
 jack = ["quego-backend-cpal?/jack"]
+opus = ["quego-core/opus"]
 
 [dependencies]
 quego-core.workspace = true
@@ -21,5 +22,6 @@ log.workspace = true
 env_logger.workspace = true
 
 [dev-dependencies]
+quego-test-support.workspace = true
 # The end-to-end tests drive the real backend directly.
 quego-backend-cpal.workspace = true

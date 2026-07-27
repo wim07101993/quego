@@ -376,7 +376,7 @@ fn draw_inspector(frame: &mut Frame, area: Rect, app: &App) {
             };
             Row::new(vec![
                 Cell::from(field.label()).style(label_style),
-                Cell::from(field.value_in(cue, app.session.controller.show())),
+                Cell::from(field.value(cue, app.session.controller.show())),
             ])
         })
         .collect();

@@ -4,29 +4,25 @@ use std::path::Path;
 
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 
+use symphonia::core::codecs::registry::CodecRegistry;
+
 use crate::audio::clip::AudioClip;
 use crate::audio::resample::resample_interleaved;
 use crate::error::{Error, Result};
 
-/// File extensions [`load_clip`] can decode, for frontend file dialogs.
+/// Extensions every build can decode, grouped by container.
 ///
-/// This is a convenience for file pickers, not a gate. Decoding is driven by the file's
-/// contents, so a file with the wrong suffix — or none at all — still plays; the list only
-/// decides what a dialog offers to show by default.
-///
-/// Opus is deliberately absent: Symphonia can demux it out of an Ogg stream but ships no
-/// Opus decoder, so offering it in a dialog would only produce a cue that fails to load.
-/// Grouped by container:
-/// RIFF, AIFF and CAF (PCM, ADPCM, ALAC); FLAC; MPEG audio (MP1/MP2/MP3);
-/// Ogg (Vorbis, FLAC); MP4 and raw ADTS (AAC, ALAC); Matroska.
+/// RIFF, AIFF and CAF (PCM, ADPCM, ALAC); FLAC; MPEG audio (MP1/MP2/MP3); Ogg (Vorbis,
+/// FLAC); MP4 and raw ADTS (AAC, ALAC); Matroska.
 #[rustfmt::skip]
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+const BASE_EXTENSIONS: &[&str] = &[
     "wav", "wave", "aiff", "aif", "aifc", "caf",
     "flac",
     "mp3", "mp2",
@@ -34,6 +30,25 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "m4a", "mp4", "aac",
     "mka",
 ];
+
+/// File extensions [`load_clip`] can decode, for frontend file dialogs.
+///
+/// A convenience for file pickers, not a gate: decoding is driven by the file's contents, so
+/// a file with the wrong suffix — or none at all — still plays. The list only decides what a
+/// dialog offers by default.
+///
+/// `opus` appears only when the crate is built with the `opus` feature. Offering it otherwise
+/// would just produce a cue that fails to load, since Symphonia has no Opus decoder of its own.
+pub fn supported_extensions() -> &'static [&'static str] {
+    static ALL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut list = BASE_EXTENSIONS.to_vec();
+        if cfg!(feature = "opus") {
+            list.push("opus");
+        }
+        list
+    })
+}
 
 /// Decode `path` in full and convert it to `target_rate`.
 ///
@@ -61,6 +76,21 @@ pub fn load_clip(path: impl AsRef<Path>, target_rate: u32) -> Result<AudioClip> 
         target_rate
     };
     Ok(AudioClip::new(samples, channels, rate, source_rate))
+}
+
+/// The codec registry, built once.
+///
+/// Symphonia's own registry plus anything this build adds on top. Opus is the only addition
+/// today, and only when the `opus` feature is on.
+fn codecs() -> &'static CodecRegistry {
+    static REGISTRY: std::sync::OnceLock<CodecRegistry> = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        #[cfg(feature = "opus")]
+        registry.register_audio_decoder::<symphonia_adapter_libopus::OpusDecoder>();
+        registry
+    })
 }
 
 /// Decode a file to interleaved f32 at its native rate.
@@ -101,9 +131,20 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, u16, u32)> {
         .ok_or_else(|| decode_error("audio track has no codec parameters".to_string()))?
         .clone();
 
-    let mut decoder = symphonia::default::get_codecs()
+    let mut decoder = codecs()
         .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
-        .map_err(|e| decode_error(e.to_string()))?;
+        .map_err(|e| {
+            // "unsupported audio codec" is true but useless when the fix is a build flag.
+            if !cfg!(feature = "opus") && codec_params.codec == CODEC_ID_OPUS {
+                decode_error(
+                    "this build has no Opus support; rebuild with `--features opus`, or \
+                     convert the file with `ffmpeg -i in.opus out.flac`"
+                        .to_string(),
+                )
+            } else {
+                decode_error(e.to_string())
+            }
+        })?;
 
     // Pre-size from the declared frame count when the container provides one, so long
     // files do not spend the decode repeatedly reallocating.
@@ -206,34 +247,7 @@ fn append_interleaved(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    /// Write a minimal 16-bit PCM WAV file, so the decode path can be tested without
-    /// committing binary fixtures.
-    fn write_wav(path: &Path, channels: u16, rate: u32, frames: &[Vec<i16>]) {
-        let bits = 16u16;
-        let block_align = channels * bits / 8;
-        let data_len = (frames.len() * block_align as usize) as u32;
-        let mut file = std::fs::File::create(path).unwrap();
-        file.write_all(b"RIFF").unwrap();
-        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        file.write_all(b"WAVEfmt ").unwrap();
-        file.write_all(&16u32.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-        file.write_all(&channels.to_le_bytes()).unwrap();
-        file.write_all(&rate.to_le_bytes()).unwrap();
-        file.write_all(&(rate * block_align as u32).to_le_bytes())
-            .unwrap();
-        file.write_all(&block_align.to_le_bytes()).unwrap();
-        file.write_all(&bits.to_le_bytes()).unwrap();
-        file.write_all(b"data").unwrap();
-        file.write_all(&data_len.to_le_bytes()).unwrap();
-        for frame in frames {
-            for sample in frame {
-                file.write_all(&sample.to_le_bytes()).unwrap();
-            }
-        }
-    }
+    use quego_test_support::write_wav_frames;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("quego-decode-{name}"));
@@ -252,7 +266,7 @@ mod tests {
                 vec![value, -value]
             })
             .collect();
-        write_wav(&path, 2, 44_100, &frames);
+        write_wav_frames(&path, 2, 44_100, &frames);
 
         let clip = load_clip(&path, 44_100).unwrap();
         assert_eq!(clip.channels, 2);
@@ -276,7 +290,7 @@ mod tests {
         let dir = temp_dir("resample");
         let path = dir.join("tone.wav");
         let frames: Vec<Vec<i16>> = (0..44_100).map(|_| vec![10_000]).collect();
-        write_wav(&path, 1, 44_100, &frames);
+        write_wav_frames(&path, 1, 44_100, &frames);
 
         let clip = load_clip(&path, 48_000).unwrap();
         assert_eq!(clip.sample_rate, 48_000);
@@ -309,7 +323,7 @@ mod tests {
     fn reports_empty_files() {
         let dir = temp_dir("empty");
         let path = dir.join("silence.wav");
-        write_wav(&path, 2, 48_000, &[]);
+        write_wav_frames(&path, 2, 48_000, &[]);
         let error = load_clip(&path, 48_000).unwrap_err();
         assert!(
             matches!(error, Error::EmptyAudio { .. } | Error::Decode { .. }),

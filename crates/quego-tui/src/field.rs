@@ -195,19 +195,17 @@ impl Field {
     }
 
     /// Current value, formatted for display.
-    pub fn value(self, cue: &Cue) -> String {
+    pub fn value(self, cue: &Cue, show: &Show) -> String {
         let audio = cue.audio_params();
         let control = cue.control_params();
         match self {
             Field::ControlAction => control
                 .map(|c| c.action.label().to_string())
                 .unwrap_or_default(),
-            // Resolving a target to a name needs the whole show; see `value_in`.
+            // A target is stored as an id, which means nothing to an operator, so it is
+            // resolved against the show it belongs to.
             Field::ControlTarget => control
-                .map(|c| match c.target {
-                    None => "everything playing".to_string(),
-                    Some(_) => "(a cue)".to_string(),
-                })
+                .map(|c| show.control_target_label(c))
                 .unwrap_or_default(),
             Field::ControlFadeTime => control.map(|c| seconds(c.fade.seconds)).unwrap_or_default(),
             Field::ControlFadeCurve => control
@@ -267,22 +265,11 @@ impl Field {
         }
     }
 
-    /// Current value, resolving anything that needs the rest of the show.
-    ///
-    /// Only a control cue's target needs this: it is stored as an id, and an id means
-    /// nothing to an operator. Everything else defers to [`Field::value`].
-    pub fn value_in(self, cue: &Cue, show: &Show) -> String {
-        match (self, cue.control_params()) {
-            (Field::ControlTarget, Some(control)) => show.control_target_label(control),
-            _ => self.value(cue),
-        }
-    }
-
     /// The value to pre-fill when the operator starts typing.
     ///
     /// Deliberately raw rather than the formatted display value, so that editing a gain
     /// offers `-6` and not `-6.0 dB`.
-    pub fn edit_value(self, cue: &Cue) -> String {
+    pub fn edit_value(self, cue: &Cue, show: &Show) -> String {
         let audio = cue.audio_params();
         match self {
             Field::Description => cue.description.clone(),
@@ -309,7 +296,7 @@ impl Field {
             Field::Routing => audio
                 .map(|a| encode_routing(&a.routing))
                 .unwrap_or_default(),
-            _ => self.value(cue),
+            _ => self.value(cue, show),
         }
     }
 
@@ -569,11 +556,16 @@ mod tests {
         Cue::audio("rain.wav")
     }
 
+    /// An empty show, enough for every field that does not resolve a control target.
+    fn show() -> Show {
+        Show::new()
+    }
+
     #[test]
     fn every_field_renders_a_value() {
         let cue = cue();
         for field in Field::ALL {
-            let value = field.value(&cue);
+            let value = field.value(&cue, &show());
             assert!(!field.label().is_empty(), "{field:?} should have a label");
             // Only optional text fields may be blank.
             if !matches!(field, Field::Number | Field::Name) {
@@ -614,12 +606,16 @@ mod tests {
 
         // The pre-filled edit value parses back to the same thing.
         for field in [Field::Gain, Field::FadeInTime, Field::Start, Field::PreWait] {
-            let raw = field.edit_value(&cue);
+            let raw = field.edit_value(&cue, &show());
             let mut copy = cue.clone();
             field
                 .apply(&mut copy, &raw)
                 .expect("its own value should parse");
-            assert_eq!(field.value(&copy), field.value(&cue), "{field:?}");
+            assert_eq!(
+                field.value(&copy, &show()),
+                field.value(&cue, &show()),
+                "{field:?}"
+            );
         }
     }
 
@@ -648,7 +644,7 @@ mod tests {
         assert_eq!(cue.audio_params().unwrap().end, Some(5.0));
         Field::End.apply(&mut cue, "").unwrap();
         assert_eq!(cue.audio_params().unwrap().end, None);
-        assert_eq!(Field::End.value(&cue), "end of file");
+        assert_eq!(Field::End.value(&cue, &show()), "end of file");
     }
 
     #[test]
@@ -748,7 +744,7 @@ mod tests {
     fn routing_survives_a_round_trip_through_the_prompt() {
         let mut cue = cue();
         Field::Routing.apply(&mut cue, "1>5@-6 2>6@-6").unwrap();
-        let encoded = Field::Routing.edit_value(&cue);
+        let encoded = Field::Routing.edit_value(&cue, &show());
         let mut copy = cue.clone();
         Field::Routing.apply(&mut copy, &encoded).unwrap();
         assert_eq!(
@@ -761,7 +757,7 @@ mod tests {
     fn summing_to_mono_is_a_toggle_that_resets_the_patch() {
         let mut cue = cue();
         assert_eq!(Field::MonoSum.kind(), FieldKind::Toggle);
-        assert_eq!(Field::MonoSum.value(&cue), "no");
+        assert_eq!(Field::MonoSum.value(&cue, &show()), "no");
 
         // Patch something in stereo, then switch to mono.
         Field::Routing.apply(&mut cue, "1>1 2>2").unwrap();
@@ -773,16 +769,16 @@ mod tests {
             routing.points.is_empty(),
             "the old stereo patch would mean something else in mono, so it is cleared"
         );
-        assert_eq!(Field::MonoSum.value(&cue), "yes");
+        assert_eq!(Field::MonoSum.value(&cue, &show()), "yes");
 
         // A mono patch reads as destinations only.
         Field::Routing.apply(&mut cue, "1>5 1>6").unwrap();
-        assert_eq!(Field::Routing.value(&cue), "mono → 5 6");
+        assert_eq!(Field::Routing.value(&cue, &show()), "mono → 5 6");
 
         // And back again.
         Field::MonoSum.cycle(&mut cue, 1);
         assert!(!cue.audio_params().unwrap().routing.mono);
-        assert_eq!(Field::Routing.value(&cue), "default");
+        assert_eq!(Field::Routing.value(&cue, &show()), "default");
     }
 
     #[test]
@@ -790,8 +786,8 @@ mod tests {
         let mut cue = cue();
         Field::MonoSum.cycle(&mut cue, 1);
         Field::Routing.apply(&mut cue, "1>3@-6").unwrap();
-        assert_eq!(Field::Routing.value(&cue), "mono → 3@-6.0");
-        assert_eq!(Field::MonoSum.value(&cue), "yes");
+        assert_eq!(Field::Routing.value(&cue, &show()), "mono → 3@-6.0");
+        assert_eq!(Field::MonoSum.value(&cue, &show()), "yes");
     }
 
     #[test]

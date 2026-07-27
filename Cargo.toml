@@ -13,6 +13,7 @@ rust-version = "1.90"
 quego-core = { path = "crates/quego-core", version = "0.1.0" }
 quego-backend-cpal = { path = "crates/quego-backend-cpal", version = "0.1.0" }
 quego-app = { path = "crates/quego-app", version = "0.1.0" }
+quego-test-support = { path = "crates/quego-test-support", version = "0.1.0" }
 
 anyhow = "1"
 thiserror = "2"

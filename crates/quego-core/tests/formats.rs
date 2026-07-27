@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use quego_core::audio::{SUPPORTED_EXTENSIONS, load_clip};
+use quego_core::audio::{load_clip, supported_extensions};
 
 /// The tone every fixture encodes.
 const TONE_HZ: f64 = 440.0;
@@ -117,19 +117,20 @@ fn the_advertised_extensions_match_what_decodes() {
     for name in ["tone.flac", "tone.mp3", "tone.ogg"] {
         let extension = name.rsplit('.').next().unwrap();
         assert!(
-            SUPPORTED_EXTENSIONS.contains(&extension),
+            supported_extensions().contains(&extension),
             "{extension} decodes but is not offered in file dialogs"
         );
     }
 
-    // Symphonia has no Opus decoder. If a future version gains one, this assertion is the
-    // reminder to add the extension back.
-    assert!(
-        !SUPPORTED_EXTENSIONS.contains(&"opus"),
-        "opus is advertised but Symphonia cannot decode it"
+    // Opus is only decodable when this crate was built with the `opus` feature, so the
+    // advertised list has to track the build rather than being fixed.
+    assert_eq!(
+        supported_extensions().contains(&"opus"),
+        cfg!(feature = "opus"),
+        "the opus extension should be offered exactly when it can be decoded"
     );
 
-    for extension in SUPPORTED_EXTENSIONS {
+    for extension in supported_extensions() {
         assert!(
             !extension.starts_with('.')
                 && extension
@@ -138,6 +139,48 @@ fn the_advertised_extensions_match_what_decodes() {
             "{extension:?} is not a bare lowercase extension; rfd expects no leading dot"
         );
     }
+}
+
+/// Opus needs libopus, so it is only built and only tested when the feature is on.
+#[cfg(feature = "opus")]
+#[test]
+fn decodes_opus() {
+    let path = fixture("tone.opus");
+    let clip = load_clip(&path, 0).expect("opus should decode");
+    assert_eq!(clip.channels, 1);
+    // Opus always decodes at 48 kHz regardless of what went in.
+    assert_eq!(clip.sample_rate, 48_000);
+
+    let expected = (FIXTURE_SECONDS * 48_000.0) as usize;
+    assert!(
+        clip.frames >= expected / 2 && clip.frames <= expected * 2,
+        "expected about {expected} frames, got {}",
+        clip.frames
+    );
+
+    let ratio = tone_ratio(&clip.samples, clip.sample_rate, TONE_HZ);
+    assert!(
+        ratio > 0.5,
+        "opus did not decode the tone (ratio {ratio:.3})"
+    );
+}
+
+/// Without the feature, an Opus file must say what to do about it rather than reporting a
+/// bare "unsupported codec" that leaves the operator guessing.
+#[cfg(not(feature = "opus"))]
+#[test]
+fn opus_without_the_feature_explains_itself() {
+    let error = load_clip(fixture("tone.opus"), 0)
+        .expect_err("opus should not decode without the feature")
+        .to_string();
+    assert!(
+        error.contains("--features opus"),
+        "the error should name the build flag, got {error:?}"
+    );
+    assert!(
+        error.contains("ffmpeg"),
+        "and offer a way out without rebuilding, got {error:?}"
+    );
 }
 
 /// The decoder documents that the extension is only a hint, so a mislabelled file must

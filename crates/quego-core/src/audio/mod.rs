@@ -10,6 +10,6 @@ pub mod resample;
 pub mod voice;
 
 pub use clip::{AudioClip, PeakBucket};
-pub use decode::{SUPPORTED_EXTENSIONS, load_clip};
+pub use decode::{load_clip, supported_extensions};
 pub use render::{MAX_VOICES, Renderer};
 pub use voice::Voice;

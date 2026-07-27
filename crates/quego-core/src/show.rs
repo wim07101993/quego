@@ -1022,8 +1022,31 @@ impl Show {
         }
     }
 
+    /// Rewrite every media path for a show that is about to be written to `new_path`.
+    ///
+    /// Each path is resolved against where the show currently lives, then stored relative to
+    /// where it is going if it sits inside that directory, and absolute if it does not.
+    ///
+    /// Doing this at save time rather than when a cue is added is what makes the rule hold:
+    /// a cue added before the show had a filename has nothing to be relative *to*, and "Save
+    /// as" into another folder would otherwise leave relative paths pointing at whatever
+    /// happens to sit beside the new file.
+    pub fn rebase_paths(&mut self, old_path: Option<&Path>, new_path: &Path) {
+        for cue in &mut self.cues {
+            let Some(audio) = cue.audio_params_mut() else {
+                continue;
+            };
+            let absolute = Self::resolve_path(old_path, &audio.path);
+            audio.path = Self::relativize_path(Some(new_path), &absolute);
+        }
+    }
+
     /// Express `media_path` relative to the show's directory when it lives alongside it,
     /// so that moving the show folder does not break its cues.
+    ///
+    /// Anything outside that directory is left absolute: reaching upwards with `..` would
+    /// only be portable if the whole tree above the show moved with it, which is not what
+    /// copying a show folder does.
     pub fn relativize_path(show_path: Option<&Path>, media_path: &Path) -> PathBuf {
         let Some(dir) = show_path.and_then(|p| p.parent()) else {
             return media_path.to_path_buf();

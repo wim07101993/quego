@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::audio::clip::AudioClip;
-use crate::audio::decode::{SUPPORTED_EXTENSIONS, load_clip};
+use crate::audio::decode::{load_clip, supported_extensions};
 use crate::backend::{AudioBackend, StreamInfo, StreamRequest};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
@@ -344,6 +344,9 @@ impl Controller {
     /// Save to `path`, appending the `.quego` extension if it is missing.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = Show::with_extension(path);
+        // Store media paths relative to wherever the show is landing, so a show folder stays
+        // portable and "Save as" elsewhere does not quietly repoint the cues.
+        self.show.rebase_paths(self.show_path.as_deref(), &path);
         self.show.save(&path)?;
         self.show_path = Some(path.clone());
         self.dirty = false;
@@ -361,7 +364,7 @@ impl Controller {
     /// Only a hint for the picker: the decoder sniffs the file's contents, so a file whose
     /// suffix is missing or wrong still loads.
     pub fn audio_extensions() -> &'static [&'static str] {
-        SUPPORTED_EXTENSIONS
+        supported_extensions()
     }
 
     // -- cues -------------------------------------------------------------------------
@@ -1495,33 +1498,17 @@ impl std::fmt::Debug for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quego_test_support::{write_cue_wav, write_square};
+
+    /// A constant-amplitude cue, so its peak and RMS are both exactly `amplitude`.
+    fn write_level(path: &Path, seconds: f64, amplitude: f32) {
+        let value = (amplitude.clamp(0.0, 1.0) * 32_767.0) as i16;
+        write_square(path, seconds, 48_000, value);
+    }
     use crate::backend::null::NullBackend;
     use crate::show::{AudioCue, CuePayload};
     use std::io::Write;
     use std::time::Duration;
-
-    /// Write a short WAV file so cues have something real to play.
-    fn write_wav(path: &Path, seconds: f64) {
-        let rate = 48_000u32;
-        let frames = (seconds * rate as f64) as usize;
-        let mut file = std::fs::File::create(path).unwrap();
-        let data_len = (frames * 2) as u32;
-        file.write_all(b"RIFF").unwrap();
-        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        file.write_all(b"WAVEfmt ").unwrap();
-        file.write_all(&16u32.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&rate.to_le_bytes()).unwrap();
-        file.write_all(&(rate * 2).to_le_bytes()).unwrap();
-        file.write_all(&2u16.to_le_bytes()).unwrap();
-        file.write_all(&16u16.to_le_bytes()).unwrap();
-        file.write_all(b"data").unwrap();
-        file.write_all(&data_len.to_le_bytes()).unwrap();
-        for _ in 0..frames {
-            file.write_all(&16_000i16.to_le_bytes()).unwrap();
-        }
-    }
 
     fn workspace(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("quego-controller-{name}"));
@@ -1539,7 +1526,7 @@ mod tests {
             .unwrap();
         for index in 0..count {
             let path = dir.join(format!("cue{index}.wav"));
-            write_wav(&path, 1.0);
+            write_cue_wav(&path, 1.0);
             controller.add_audio_cue(&path);
         }
         (controller, dir)
@@ -1649,6 +1636,93 @@ mod tests {
             ended.contains("rewind"),
             "expected an end-of-show message, got {ended:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The case the operator sees: cues added before the show has a name still end up stored
+    /// relative to it once it is saved beside them.
+    #[test]
+    fn saving_stores_media_beside_the_show_as_a_relative_path() {
+        let dir = workspace("rebase-new");
+        let audio_dir = dir.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let media = audio_dir.join("rain.wav");
+        write_cue_wav(&media, 0.1);
+
+        // No filename yet, so the cue can only be stored absolute at this point.
+        let mut controller = Controller::new();
+        let id = controller.add_audio_cue(&media);
+        assert!(controller.cue(id).unwrap().path().unwrap().is_absolute());
+
+        controller.save_as(dir.join("show.quego")).unwrap();
+
+        assert_eq!(
+            controller.cue(id).unwrap().path().unwrap(),
+            Path::new("audio/rain.wav"),
+            "saving should re-express the path relative to the show"
+        );
+        // And it must still point at the same file afterwards.
+        assert_eq!(controller.resolved_path(id).unwrap(), media);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Media outside the show's folder cannot be expressed relatively without `..`, so it
+    /// stays absolute rather than being mangled.
+    #[test]
+    fn media_outside_the_show_folder_stays_absolute() {
+        let dir = workspace("rebase-outside");
+        let shows = dir.join("shows");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&shows).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let media = elsewhere.join("rain.wav");
+        write_cue_wav(&media, 0.1);
+
+        let mut controller = Controller::new();
+        let id = controller.add_audio_cue(&media);
+        controller.save_as(shows.join("show.quego")).unwrap();
+
+        let stored = controller.cue(id).unwrap().path().unwrap().to_path_buf();
+        assert!(
+            stored.is_absolute(),
+            "a sibling directory should stay absolute, got {stored:?}"
+        );
+        assert_eq!(controller.resolved_path(id).unwrap(), media);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Save as" into another folder must not leave a relative path pointing at whatever
+    /// happens to sit beside the new file.
+    #[test]
+    fn saving_elsewhere_repoints_paths_at_the_original_media() {
+        let dir = workspace("rebase-moved");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        let audio_dir = first.join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let media = audio_dir.join("rain.wav");
+        write_cue_wav(&media, 0.1);
+
+        let mut controller = Controller::new();
+        let id = controller.add_audio_cue(&media);
+        controller.save_as(first.join("show.quego")).unwrap();
+        assert_eq!(
+            controller.cue(id).unwrap().path().unwrap(),
+            Path::new("audio/rain.wav")
+        );
+
+        // The media does not move, so the stored path has to become absolute to keep up.
+        controller.save_as(second.join("show.quego")).unwrap();
+        assert_eq!(
+            controller.resolved_path(id).unwrap(),
+            media,
+            "the cue must still resolve to the file it always meant"
+        );
+        assert!(controller.cue(id).unwrap().path().unwrap().is_absolute());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2227,7 +2301,7 @@ mod tests {
         let audio_dir = dir.join("audio");
         std::fs::create_dir_all(&audio_dir).unwrap();
         let media = audio_dir.join("rain.wav");
-        write_wav(&media, 0.1);
+        write_cue_wav(&media, 0.1);
 
         let mut controller = Controller::new();
         controller.save_as(dir.join("show")).unwrap();
@@ -2259,7 +2333,7 @@ mod tests {
     fn clips_are_shared_between_cues_using_the_same_file() {
         let dir = workspace("shared-clip");
         let media = dir.join("shared.wav");
-        write_wav(&media, 0.2);
+        write_cue_wav(&media, 0.2);
 
         let mut controller = Controller::new();
         controller
@@ -2298,8 +2372,8 @@ mod tests {
         let dir = workspace("swap-file");
         let short = dir.join("short.wav");
         let long = dir.join("long.wav");
-        write_wav(&short, 0.2);
-        write_wav(&long, 0.8);
+        write_cue_wav(&short, 0.2);
+        write_cue_wav(&long, 0.8);
 
         let mut controller = Controller::new();
         controller
@@ -2385,7 +2459,7 @@ mod tests {
     fn routing_survives_a_channel_count_change() {
         let dir = workspace("routing-channels");
         let media = dir.join("mono.wav");
-        write_wav(&media, 0.2);
+        write_cue_wav(&media, 0.2);
 
         let mut controller = Controller::new();
         controller
@@ -2407,38 +2481,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Write a constant-amplitude WAV, so its peak and RMS are both known exactly.
-    fn write_level_wav(path: &Path, seconds: f64, amplitude: f32) {
-        let rate = 48_000u32;
-        let frames = (seconds * rate as f64) as usize;
-        let value = (amplitude.clamp(0.0, 1.0) * 32_767.0) as i16;
-        let mut file = std::fs::File::create(path).unwrap();
-        let data_len = (frames * 2) as u32;
-        file.write_all(b"RIFF").unwrap();
-        file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-        file.write_all(b"WAVEfmt ").unwrap();
-        file.write_all(&16u32.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&1u16.to_le_bytes()).unwrap();
-        file.write_all(&rate.to_le_bytes()).unwrap();
-        file.write_all(&(rate * 2).to_le_bytes()).unwrap();
-        file.write_all(&2u16.to_le_bytes()).unwrap();
-        file.write_all(&16u16.to_le_bytes()).unwrap();
-        file.write_all(b"data").unwrap();
-        file.write_all(&data_len.to_le_bytes()).unwrap();
-        // A square wave: every sample is at full amplitude, so peak == rms exactly.
-        for frame in 0..frames {
-            let sample = if frame % 2 == 0 { value } else { -value };
-            file.write_all(&sample.to_le_bytes()).unwrap();
-        }
-    }
-
     #[test]
     fn measures_the_level_of_the_played_region() {
         let dir = workspace("levels");
         let path = dir.join("quiet.wav");
         // -20 dBFS square wave: peak and RMS are both -20 dB.
-        write_level_wav(&path, 0.5, db_to_gain(-20.0));
+        write_level(&path, 0.5, db_to_gain(-20.0));
 
         let mut controller = Controller::new();
         controller
@@ -2466,7 +2514,7 @@ mod tests {
     fn peak_normalisation_lands_on_its_target() {
         let dir = workspace("normalize-peak");
         let path = dir.join("quiet.wav");
-        write_level_wav(&path, 0.5, db_to_gain(-24.0));
+        write_level(&path, 0.5, db_to_gain(-24.0));
 
         let mut controller = Controller::new();
         controller
@@ -2497,7 +2545,7 @@ mod tests {
     fn normalisation_is_applied_to_the_fader_not_the_audio() {
         let dir = workspace("normalize-nondestructive");
         let path = dir.join("tone.wav");
-        write_level_wav(&path, 0.5, db_to_gain(-12.0));
+        write_level(&path, 0.5, db_to_gain(-12.0));
 
         let mut controller = Controller::new();
         controller
@@ -2528,7 +2576,7 @@ mod tests {
         let path = dir.join("loud.wav");
         // A square wave at -6 dB: RMS is also -6 dB, so a -3 dB RMS target would ask for
         // +3 dB, which would put peaks at -3 dB. Asking for 0 dB RMS must be held back.
-        write_level_wav(&path, 0.5, db_to_gain(-6.0));
+        write_level(&path, 0.5, db_to_gain(-6.0));
 
         let mut controller = Controller::new();
         controller
@@ -2625,7 +2673,7 @@ mod tests {
         // Three cues, twelve decibels apart.
         for (index, level) in [-30.0_f32, -18.0, -6.0].iter().enumerate() {
             let path = dir.join(format!("cue{index}.wav"));
-            write_level_wav(&path, 0.3, db_to_gain(*level));
+            write_level(&path, 0.3, db_to_gain(*level));
             controller.add_audio_cue(&path);
         }
 
@@ -2650,7 +2698,7 @@ mod tests {
     fn silent_and_unloaded_cues_are_skipped_by_normalisation() {
         let dir = workspace("normalize-silent");
         let silent = dir.join("silence.wav");
-        write_level_wav(&silent, 0.2, 0.0);
+        write_level(&silent, 0.2, 0.0);
 
         let mut controller = Controller::new();
         controller
@@ -2689,7 +2737,7 @@ mod tests {
     fn a_preview_does_not_change_anything() {
         let dir = workspace("normalize-preview");
         let path = dir.join("tone.wav");
-        write_level_wav(&path, 0.3, db_to_gain(-20.0));
+        write_level(&path, 0.3, db_to_gain(-20.0));
 
         let mut controller = Controller::new();
         controller
@@ -2715,7 +2763,7 @@ mod tests {
     fn normalisation_reaches_a_playing_cue() {
         let dir = workspace("normalize-live");
         let path = dir.join("tone.wav");
-        write_level_wav(&path, 2.0, db_to_gain(-24.0));
+        write_level(&path, 2.0, db_to_gain(-24.0));
 
         let mut controller = Controller::new();
         controller

@@ -64,20 +64,46 @@ external codec libraries to install.
 | Ogg (`.ogg`, `.oga`) | Vorbis, FLAC |
 | MP4 / ISO-BMFF (`.m4a`, `.mp4`, `.aac`) | AAC, ALAC |
 | Matroska (`.mka`) | any of the above |
+| Ogg Opus (`.opus`) | Opus — **opt-in**, see below |
 
 Files are decoded fully into memory and sample-rate converted to the output device's rate when
 they are added, so playback itself never waits on a disk or a decoder.
 
 The format is detected from the file's **contents**, not its name — a file with the wrong
 extension, or none at all, still plays. The extension list only decides what the file dialogs
-offer to show.
+offer by default; every dialog also has an **All files** option, so an oddly-named file can
+always be picked and tried.
 
-**Opus is not supported.** Symphonia can demux it from an Ogg stream but ships no Opus decoder.
-Convert to FLAC (lossless) or Vorbis first:
+### Opus
+
+Opus is **opt-in**, because Symphonia has no Opus decoder of its own and the only trustworthy
+one is the reference C library:
+
+```sh
+cargo build --release --features opus
+```
+
+That pulls in [`symphonia-adapter-libopus`], which builds libopus from source — so there is no
+package to install at runtime, but the **build** needs `cmake` and `libclang` on top of the
+usual toolchain. It is the reference implementation rather than a reimplementation, which
+matters more for a show than a shorter dependency list does.
+
+To run it straight from the source tree, the feature has to be named on the same command:
+
+```sh
+cargo run -p quego-gui --features opus   # graphical (the binary is called `quego`)
+cargo run -p quego-tui --features opus   # terminal
+```
+
+A binary built without the feature will not list `.opus` in its file dialog, and opening one
+anyway says so plainly rather than failing with a bare "unsupported codec". Convert ahead of
+time instead:
 
 ```sh
 ffmpeg -i cue.opus cue.flac
 ```
+
+[`symphonia-adapter-libopus`]: https://crates.io/crates/symphonia-adapter-libopus
 
 ## Installing
 
@@ -106,6 +132,7 @@ cargo build --release --features jack        # JACK / PipeWire-JACK
 cargo build --release --features pipewire    # native PipeWire
 cargo build --release --features pulseaudio  # native PulseAudio
 cargo build --release --features realtime    # ask the OS for realtime audio thread priority
+cargo build --release --features opus        # Opus playback (needs cmake and libclang)
 ```
 
 ## Running
@@ -256,7 +283,10 @@ JSON, with a format marker and version so later versions can migrate older docum
 }
 ```
 
-Media paths are stored relative to the show file when the media sits alongside it. The `kind`
+Media paths are rewritten each time the show is saved: relative when the file sits inside the
+show's own directory, absolute when it does not. So a show folder can be copied between
+machines intact, while a cue pointing at a shared library elsewhere on disk keeps working —
+and saving a copy into another folder repoints nothing behind your back. The `kind`
 tag selects the cue type, so a show written by an older version still loads.
 
 ## Roadmap

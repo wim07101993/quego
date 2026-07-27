@@ -3,43 +3,13 @@
 //! The hardware tests skip themselves when no output device can be opened, so this suite
 //! passes on a headless CI machine while still exercising the whole chain on a workstation.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use quego_core::backend::{AudioBackend, StreamRequest, null::NullBackend};
 use quego_core::controller::Controller;
 use quego_core::show::{ContinueMode, FadeSpec, LoopMode, Routing};
-
-/// Write a sine tone as a 16-bit WAV.
-fn write_tone(path: &Path, seconds: f64, frequency: f64, channels: u16, rate: u32) {
-    let frames = (seconds * rate as f64) as usize;
-    let block_align = channels * 2;
-    let data_len = (frames * block_align as usize) as u32;
-
-    let mut file = std::fs::File::create(path).expect("cannot create the test tone");
-    file.write_all(b"RIFF").unwrap();
-    file.write_all(&(36 + data_len).to_le_bytes()).unwrap();
-    file.write_all(b"WAVEfmt ").unwrap();
-    file.write_all(&16u32.to_le_bytes()).unwrap();
-    file.write_all(&1u16.to_le_bytes()).unwrap();
-    file.write_all(&channels.to_le_bytes()).unwrap();
-    file.write_all(&rate.to_le_bytes()).unwrap();
-    file.write_all(&(rate * block_align as u32).to_le_bytes())
-        .unwrap();
-    file.write_all(&block_align.to_le_bytes()).unwrap();
-    file.write_all(&16u16.to_le_bytes()).unwrap();
-    file.write_all(b"data").unwrap();
-    file.write_all(&data_len.to_le_bytes()).unwrap();
-
-    for frame in 0..frames {
-        let t = frame as f64 / rate as f64;
-        let value = ((t * frequency * std::f64::consts::TAU).sin() * 12_000.0) as i16;
-        for _ in 0..channels {
-            file.write_all(&value.to_le_bytes()).unwrap();
-        }
-    }
-}
+use quego_test_support::write_tone;
 
 fn workspace(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quego-e2e-{name}"));

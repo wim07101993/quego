@@ -16,3 +16,14 @@ uuid.workspace = true
 crossbeam-channel.workspace = true
 symphonia = { version = "0.6", features = ["all-codecs", "all-formats"] }
 rubato = "4"
+
+# Opus has no pure-Rust decoder in Symphonia, so it is opt-in: this adapter builds libopus
+# from source, which needs cmake and libclang at build time.
+symphonia-adapter-libopus = { version = "0.3", optional = true }
+
+[features]
+default = []
+opus = ["dep:symphonia-adapter-libopus"]
+
+[dev-dependencies]
+quego-test-support.workspace = true
