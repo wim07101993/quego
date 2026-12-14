@@ -64,16 +64,15 @@ pub fn load_clip(path: impl AsRef<Path>, target_rate: u32) -> Result<AudioClip> 
         });
     }
 
-    let samples = if target_rate == 0 || source_rate == target_rate {
-        samples
-    } else {
-        resample_interleaved(&samples, channels, source_rate, target_rate)?
-    };
-
     let rate = if target_rate == 0 {
         source_rate
     } else {
         target_rate
+    };
+    let samples = if rate == source_rate {
+        samples
+    } else {
+        resample_interleaved(&samples, channels, source_rate, rate)?
     };
     Ok(AudioClip::new(samples, channels, rate, source_rate))
 }
@@ -124,6 +123,7 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, u16, u32)> {
         .default_track(TrackType::Audio)
         .ok_or_else(|| decode_error("file contains no audio track".to_string()))?;
     let track_id = track.id;
+    let declared_frames = track.num_frames;
     let codec_params = track
         .codec_params
         .as_ref()
@@ -154,10 +154,7 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, u16, u32)> {
         .map(|c| c.count())
         .unwrap_or(2);
     let mut samples: Vec<f32> = Vec::new();
-    if let Some(frames) = reader
-        .default_track(TrackType::Audio)
-        .and_then(|t| t.num_frames)
-    {
+    if let Some(frames) = declared_frames {
         samples.reserve((frames as usize).saturating_mul(declared_channels));
     }
 
@@ -202,7 +199,7 @@ fn decode_file(path: &Path) -> Result<(Vec<f32>, u16, u32)> {
 
     // Guard against a truncated final frame so `samples.len()` is always a whole number
     // of frames.
-    let channels_usize = channels.max(1) as usize;
+    let channels_usize = channels as usize;
     samples.truncate(samples.len() / channels_usize * channels_usize);
 
     Ok((samples, channels, rate))
@@ -250,10 +247,7 @@ mod tests {
     use quego_test_support::write_wav_frames;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("quego-decode-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        quego_test_support::empty_temp_dir(&format!("quego-decode-{name}"))
     }
 
     #[test]

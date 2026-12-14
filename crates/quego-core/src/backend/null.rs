@@ -1,6 +1,6 @@
 //! A backend that renders into nothing.
 //!
-//! Useful in three places: running the TUI on a machine with no working audio device,
+//! Useful in three places: running Quego on a machine with no working audio device,
 //! integration tests that need a real engine without real hardware, and diagnosing whether
 //! a problem is in the mixer or the driver.
 //!
@@ -72,13 +72,14 @@ impl AudioBackend for NullBackend {
         request: &StreamRequest,
         factory: RendererFactory,
     ) -> Result<Box<dyn AudioStream>> {
+        let block_frames = request.buffer_frames.unwrap_or(DEFAULT_BUFFER_FRAMES);
         let info = StreamInfo {
             backend: "null".to_string(),
             host: "null".to_string(),
             device: "Null output".to_string(),
             sample_rate: request.sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
             channels: request.channels.unwrap_or(DEFAULT_CHANNELS).max(1),
-            buffer_frames: Some(request.buffer_frames.unwrap_or(DEFAULT_BUFFER_FRAMES)),
+            buffer_frames: Some(block_frames),
             sample_format: "f32".to_string(),
         };
 
@@ -86,7 +87,7 @@ impl AudioBackend for NullBackend {
         let running = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let block_frames = info.buffer_frames.unwrap_or(DEFAULT_BUFFER_FRAMES) as usize;
+        let block_frames = block_frames as usize;
         let channels = info.channels as usize;
         let sample_rate = info.sample_rate.max(1);
         let block_duration = Duration::from_secs_f64(block_frames as f64 / sample_rate as f64);

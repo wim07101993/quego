@@ -1,6 +1,6 @@
 //! Quego's graphical frontend.
 //!
-//! Runs the same show, engine and controller as the terminal frontend, drawn with egui.
+//! Draws the show, engine and controller from `quego-core` and `quego-app` with egui.
 
 #![warn(missing_docs)]
 // A GUI binary should not also open a console window on Windows.
@@ -23,10 +23,10 @@ use quego_app::{Session, SessionArgs, print_devices};
     about = "Cue-based sound playback for live performance",
     long_about = "Quego plays a list of audio cues for theatre and live performance: any \
                   number at once, each with its own volume, fades, start and end points, \
-                  and output routing.\n\nA terminal interface is available as quego-tui."
+                  and output routing."
 )]
 struct Cli {
-    /// Options shared with the terminal frontend.
+    /// Show, audio device and logging options.
     #[command(flatten)]
     session: SessionArgs,
 }
@@ -39,9 +39,7 @@ fn main() -> Result<()> {
         return print_devices(backend.as_ref());
     }
 
-    // The graphical frontend has a terminal to log to, so logs go to stderr unless the
-    // operator asked for a file.
-    let session = Session::start(&cli.session, None)?;
+    let session = Session::start(&cli.session)?;
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

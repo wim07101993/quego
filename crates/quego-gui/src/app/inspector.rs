@@ -59,15 +59,7 @@ impl QuegoApp {
             .cues()
             .iter()
             .filter(|other| other.id != id)
-            .map(|other| {
-                let name = other.display_name();
-                let label = if other.number.trim().is_empty() {
-                    name
-                } else {
-                    format!("{} {}", other.number, name)
-                };
-                (other.id, label)
-            })
+            .map(|other| (other.id, other.numbered_name()))
             .collect();
 
         egui::Grid::new("control").num_columns(2).show(ui, |ui| {
@@ -234,14 +226,34 @@ impl QuegoApp {
         let Some(audio) = cue.audio_params() else {
             return;
         };
-        ui.label(
-            RichText::new(audio.path.display().to_string())
-                .weak()
-                .small(),
-        );
+        let replace = ui
+            .horizontal(|ui| {
+                let clicked = ui
+                    .small_button("Replace file…")
+                    .on_hover_text(
+                        "Point this cue at another audio file, or pick the same one again to \
+                         reload it after it changed. Its other settings stay.",
+                    )
+                    .clicked();
+                ui.label(
+                    RichText::new(audio.path.display().to_string())
+                        .weak()
+                        .small(),
+                );
+                clicked
+            })
+            .inner;
+        if replace {
+            self.pick_replacement_file(&ui.ctx().clone(), id);
+        }
 
         let Some(clip) = self.session.controller.cue_clip(id).cloned() else {
-            ui.label(RichText::new("Audio not loaded.").weak());
+            let text = if self.session.controller.is_audio_loading(id) {
+                "Decoding audio."
+            } else {
+                "Audio not loaded."
+            };
+            ui.label(RichText::new(text).weak());
             return;
         };
 
@@ -261,7 +273,7 @@ impl QuegoApp {
             start: audio.start,
             end: audio.end,
         };
-        let (_, action) = widgets::waveform(ui, &clip, &trim, &playheads, 72.0);
+        let action = widgets::waveform(ui, &clip, &trim, &playheads, 72.0);
 
         match action {
             WaveformAction::SetStart(seconds) => {
@@ -495,11 +507,7 @@ impl QuegoApp {
                     let mut mode = audio.loop_mode;
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("loop-mode")
-                            .selected_text(match mode {
-                                LoopMode::Off => "off".to_string(),
-                                LoopMode::Forever => "forever".to_string(),
-                                LoopMode::Times(times) => format!("{times} times"),
-                            })
+                            .selected_text(mode.label())
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut mode, LoopMode::Off, "off");
                                 ui.selectable_value(&mut mode, LoopMode::Forever, "forever");
@@ -751,6 +759,52 @@ impl QuegoApp {
                         }
                     });
                 }
+            }
+        });
+    }
+
+    /// A duration box and a curve picker for one fade.
+    fn fade_controls(
+        &mut self,
+        ui: &mut Ui,
+        id: CueId,
+        salt: &str,
+        fade: FadeSpec,
+        is_fade_in: bool,
+    ) {
+        ui.horizontal(|ui| {
+            let mut seconds = fade.seconds;
+            let changed_time = ui
+                .add(
+                    egui::DragValue::new(&mut seconds)
+                        .speed(0.1)
+                        .range(0.0..=600.0)
+                        .suffix(" s")
+                        .fixed_decimals(2),
+                )
+                .changed();
+
+            let mut curve = fade.curve;
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(curve.label())
+                .show_ui(ui, |ui| {
+                    for option in FadeCurve::ALL {
+                        ui.selectable_value(&mut curve, option, option.label());
+                    }
+                });
+
+            if changed_time || curve != fade.curve {
+                self.session.controller.edit_cue(id, |cue| {
+                    if let Some(audio) = cue.audio_params_mut() {
+                        let target = if is_fade_in {
+                            &mut audio.fade_in
+                        } else {
+                            &mut audio.fade_out
+                        };
+                        target.seconds = seconds;
+                        target.curve = curve;
+                    }
+                });
             }
         });
     }

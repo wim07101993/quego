@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use crate::audio::voice::{Envelope, RampAction, Voice};
 use crate::engine::EngineShared;
-use crate::protocol::EngineCommand;
+use crate::protocol::{EngineCommand, PlaybackId, VoiceSpec};
 
 /// Maximum number of simultaneously playing voices.
 ///
@@ -18,11 +18,29 @@ use crate::protocol::EngineCommand;
 /// realtime path that never touches the allocator.
 pub const MAX_VOICES: usize = 64;
 
+/// What the audio thread hands back, so that it is freed on the control thread instead.
+pub enum Retired {
+    /// A voice that played and has finished.
+    Finished(Voice),
+    /// A voice that never started, because every slot was busy.
+    Rejected(Box<VoiceSpec>),
+}
+
+impl Retired {
+    /// The playback this belonged to.
+    pub fn playback_id(&self) -> PlaybackId {
+        match self {
+            Retired::Finished(voice) => voice.playback_id(),
+            Retired::Rejected(spec) => spec.playback_id,
+        }
+    }
+}
+
 /// Mixes voices into an output buffer of arbitrary channel count.
 pub struct Renderer {
     voices: Vec<Option<Voice>>,
     commands: Receiver<EngineCommand>,
-    retired: Sender<Voice>,
+    retired: Sender<Retired>,
     shared: Arc<EngineShared>,
     master: Envelope,
     channels: usize,
@@ -36,7 +54,7 @@ impl Renderer {
     /// Build a renderer for a stream with the given rate and channel count.
     pub fn new(
         commands: Receiver<EngineCommand>,
-        retired: Sender<Voice>,
+        retired: Sender<Retired>,
         shared: Arc<EngineShared>,
         sample_rate: u32,
         channels: u16,
@@ -96,7 +114,7 @@ impl Renderer {
                 // Hand the voice back to the control thread so its clip reference and
                 // matrix are freed there rather than in this callback.
                 if let Some(voice) = self.voices[index].take() {
-                    let _ = self.retired.try_send(voice);
+                    let _ = self.retired.try_send(Retired::Finished(voice));
                 }
             } else {
                 self.shared.publish_voice(index, voice);
@@ -152,7 +170,7 @@ impl Renderer {
     fn handle_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             match command {
-                EngineCommand::Start(spec) => self.start_voice(*spec),
+                EngineCommand::Start(spec) => self.start_voice(spec),
                 EngineCommand::Stop { id, fade } => {
                     if let Some(voice) = self.find(id) {
                         voice.stop(&fade);
@@ -204,23 +222,24 @@ impl Renderer {
     }
 
     /// Place a new voice in the first free slot.
-    fn start_voice(&mut self, spec: crate::protocol::VoiceSpec) {
-        let channels = self.channels;
+    fn start_voice(&mut self, spec: Box<VoiceSpec>) {
         match self.voices.iter().position(|slot| slot.is_none()) {
             Some(index) => {
-                let voice = Voice::new(spec, channels);
+                let voice = Voice::new(*spec, self.channels);
                 self.shared.publish_voice(index, &voice);
                 self.voices[index] = Some(voice);
             }
             None => {
-                // Every slot is busy. Count it so the UI can say so, and let the spec drop.
+                // Every slot is busy. Count it, and hand the spec back so the control thread
+                // learns this playback is never going to appear.
                 self.shared.note_dropped_voice();
+                let _ = self.retired.try_send(Retired::Rejected(spec));
             }
         }
     }
 
     /// Find a voice by playback id.
-    fn find(&mut self, id: crate::protocol::PlaybackId) -> Option<&mut Voice> {
+    fn find(&mut self, id: PlaybackId) -> Option<&mut Voice> {
         self.voices
             .iter_mut()
             .flatten()
@@ -254,7 +273,7 @@ mod tests {
         renderer: Renderer,
         commands: Sender<EngineCommand>,
         shared: Arc<EngineShared>,
-        _retired: Receiver<Voice>,
+        retired: Receiver<Retired>,
         channels: usize,
     }
 
@@ -267,7 +286,7 @@ mod tests {
             renderer,
             commands: command_tx,
             shared,
-            _retired: retire_rx,
+            retired: retire_rx,
             channels: channels as usize,
         }
     }
@@ -383,7 +402,7 @@ mod tests {
         assert!(h.shared.snapshot().voices.is_empty());
 
         // The finished voice was handed back for disposal off the audio thread.
-        assert!(h._retired.try_recv().is_ok());
+        assert!(h.retired.try_recv().is_ok());
     }
 
     #[test]
@@ -580,6 +599,17 @@ mod tests {
             8,
             "the excess is counted, not silently lost"
         );
+        // And handed back, so the control thread knows those playbacks will never appear.
+        let rejected: Vec<u64> = h
+            .retired
+            .try_iter()
+            .filter_map(|retired| match retired {
+                Retired::Rejected(spec) => Some(spec.playback_id.0),
+                Retired::Finished(_) => None,
+            })
+            .collect();
+        let expected: Vec<u64> = (MAX_VOICES as u64 + 1..=MAX_VOICES as u64 + 8).collect();
+        assert_eq!(rejected, expected);
     }
 
     #[test]

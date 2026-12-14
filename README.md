@@ -3,8 +3,7 @@
 Cue-based sound playback for theatre and live performance, written in Rust. In the spirit of
 QLab and Linux Show Player: build a list of audio cues, then run the show from a keyboard.
 
-Quego ships two frontends over one engine — a graphical one (`quego`) and a terminal one
-(`quego-tui`) — so the same show file runs on a booth workstation or over SSH.
+Quego is a graphical application (`quego`) built on a user-interface-free engine.
 
 ## What it does today
 
@@ -22,6 +21,9 @@ Quego ships two frontends over one engine — a graphical one (`quego`) and a te
   S-curve, or logarithmic). Fade-outs can be set to land exactly on the cue's end point
   rather than cutting off.
 - **Start and end points**, set by dragging handles on the waveform or by typing exact times.
+- **Replacing a cue's file** — point a cue at a new version of its sound, or pick the same file
+  again to reload it after it was overwritten. Levels, fades, trim points, routing and the rest
+  of the cue's settings stay as they were.
 - **Descriptions** — free-form operator notes per cue, plus show-level production notes.
 - **Looping** — off, a set number of times, or forever.
 - **Pre-wait and follow-on** — delay a cue after firing it, and have it auto-continue to the
@@ -43,10 +45,10 @@ Quego ships two frontends over one engine — a graphical one (`quego`) and a te
   rewind, master fader and meters — and the editing actions are taken away, so a stray click or
   mistyped key cannot reorder, delete or retarget anything mid-performance. What you still get
   is everything you actually ride during a show: the transport, the playhead, the master fader
-  and per-cue levels. Toggle with `Ctrl-M` or the mode button in the graphical frontend, and
-  `m` in the terminal one. It is a frontend distinction only — nothing about the show file or
-  the engine changes.
-- **Cue list housekeeping** — numbering, colour tags, arming, reordering, duplication.
+  and per-cue levels. Toggle with `Ctrl-M` or the mode button. It is an interface distinction
+  only — nothing about the show file or the engine changes.
+- **Cue list housekeeping** — numbering, colour tags, arming, reordering, duplication, cut,
+  copy and paste.
 - **Master fader**, per-output-channel meters, and a panic key that cuts everything at once.
 - **Shows are JSON** under the `.quego` extension, with relative media paths so a show folder
   can be copied between machines and platforms.
@@ -67,7 +69,9 @@ external codec libraries to install.
 | Ogg Opus (`.opus`) | Opus — **opt-in**, see below |
 
 Files are decoded fully into memory and sample-rate converted to the output device's rate when
-they are added, so playback itself never waits on a disk or a decoder.
+they are added, so playback itself never waits on a disk or a decoder. Decoding runs on
+background threads, several files at a time, so the window stays responsive while a large show
+loads; the status bar counts the files still to go.
 
 The format is detected from the file's **contents**, not its name — a file with the wrong
 extension, or none at all, still plays. The extension list only decides what the file dialogs
@@ -91,8 +95,7 @@ matters more for a show than a shorter dependency list does.
 To run it straight from the source tree, the feature has to be named on the same command:
 
 ```sh
-cargo run -p quego-gui --features opus   # graphical (the binary is called `quego`)
-cargo run -p quego-tui --features opus   # terminal
+cargo run -p quego-gui --features opus   # the binary is called `quego`
 ```
 
 A binary built without the feature will not list `.opus` in its file dialog, and opening one
@@ -115,7 +118,7 @@ cd quego
 cargo build --release
 ```
 
-The binaries land in `target/release/`: `quego` (graphical) and `quego-tui` (terminal).
+The binary lands in `target/release/quego`.
 
 ### Platform notes
 
@@ -140,45 +143,47 @@ cargo build --release --features opus        # Opus playback (needs cmake and li
 ```sh
 quego                          # start with an empty show
 quego show.quego               # open a show
-quego-tui show.quego           # the same show, in a terminal
 
 quego --list-devices           # what audio hosts and outputs exist
 quego --host jack --device "Scarlett 18i20" --channels 8 --buffer-frames 256
 quego --backend null           # run silently, for editing on a machine with no audio
 ```
 
-Every option is shared by both frontends: `--host`, `--device`, `--sample-rate`,
+The options are `--host`, `--device`, `--sample-rate`,
 `--channels`, `--buffer-frames`, `--backend`, `--no-audio`, `--verbose`, `--log-file`.
 Command-line options override the device remembered in the show file, so a show built on one
 rig opens on another without editing.
 
 ### Keys
 
-The terminal frontend lists everything under `?`. The essentials, in both frontends:
+Help → Keyboard shortcuts lists them all:
 
 | Key | Action |
 |---|---|
 | `Space` | GO — fire the cue at the playhead |
-| `Esc` (GUI) / `x` (TUI) | Panic — cut all output immediately |
-| `Enter` (GUI) / `f` (TUI) | Fire the selected cue without moving the playhead |
-| `s` / `S` (TUI) | Stop the selected cue / stop everything over two seconds |
-| `Ctrl-M` (GUI) / `m` (TUI) | Switch between edit mode and show mode |
-| `Delete` (GUI) / `D` (TUI) | Delete the selected cue (edit mode only) |
-| `c` (TUI) | Add a control cue aimed at the selected cue (GUI: Cues → Add control cue) |
-| `Home` (GUI) / `r` (TUI) | Rewind to the first cue |
-| `p` (TUI) | Move the playhead to the cursor |
-| `N` / `M` / `t` (TUI) | Normalise the selected cue / every cue / change the target |
+| `Esc` | Panic — cut all output immediately |
+| `Enter` | Fire the selected cue without moving the playhead |
+| `S` | Stop the selected cue, using its fade-out |
+| `Ctrl-M` | Switch between edit mode and show mode |
+| `Delete` | Delete the selected cue (edit mode only) |
+| `Home` | Rewind to the first cue |
+| `Up` / `Down` | Move the selection |
+| `Ctrl-Up` / `Ctrl-Down` | Move the selected cue up or down the list |
+| Drag a cue | Move it to a new place in the list (edit mode only) |
+| Right-click a cue | Cut, copy, duplicate, paste or delete it, or replace its audio file |
+| `Ctrl-X` / `Ctrl-C` / `Ctrl-V` | Cut, copy or paste the selected cue; paste lands below the selection |
 | `Ctrl-S`, `Ctrl-O` | Save, open |
 
-In the graphical frontend the playhead follows the selection: picking a cue parks the playhead
+Control cues are added from Cues → Add control cue.
+
+The playhead follows the selection: picking a cue parks the playhead
 on it, so the highlighted cue is always the one GO will fire, and GO moves the highlight along
 as the show runs. Once the show has passed its last cue and everything has stopped, GO starts
 the highlighted cue again rather than refusing until you rewind. It will not do this while a
 cue is still playing — mid-show, GO that has run out of cues says so instead of restarting.
 
-Because of that, the graphical frontend has no separate "move the playhead" command: selecting
-a cue already is one. The terminal frontend does keep the cursor and the playhead separate,
-with `p` and `r` to move the playhead explicitly.
+Because of that, there is no separate "move the playhead" command: selecting a cue already is
+one.
 
 ### Levels and normalisation
 
@@ -205,8 +210,8 @@ The layering exists so that the user interface and the audio device are both rep
 without touching the parts that decide what a show *is*.
 
 ```
-  frontends     quego-gui (egui)          quego-tui (ratatui)
-                        \                        /
+  frontend                      quego-gui (egui)
+                                    |
   application                   quego-app                     CLI, logging, session bootstrap
                                     |
   core                        Controller                      show document, playhead, cue firing
@@ -226,17 +231,18 @@ without touching the parts that decide what a show *is*.
   backend means implementing two traits (`AudioBackend`, `AudioStream`) and nothing else.
   `NullBackend`, inside the core, renders into nothing — useful headless, in tests, and for
   telling a mixer problem apart from a driver problem.
-- **`quego-app`** holds everything the two frontends would otherwise duplicate: argument
-  parsing, device selection, logging, show loading.
-- **`quego-gui`** and **`quego-tui`** only draw and translate input. Both drive the same
-  `Controller` methods.
+- **`quego-app`** holds everything a frontend needs besides drawing: argument parsing, device
+  selection, logging, show loading. A second frontend would reuse it rather than repeat it.
+- **`quego-gui`** only draws and translates input into `Controller` calls.
 
 ### Realtime behaviour
 
 The audio callback never allocates, locks, or blocks:
 
 - Cue audio is decoded into memory and sample-rate converted **when the cue is loaded**, not
-  while it plays. A show cannot glitch because the filesystem stalled.
+  while it plays, on background threads that hand finished clips to the controller's tick. A
+  show cannot glitch because the filesystem stalled, and the window does not freeze while it
+  loads.
 - Voice slots are preallocated (64 of them), so starting a cue never touches the allocator.
 - Routing matrices are computed on the control thread and moved into the audio thread.
 - Commands travel over a bounded lock-free queue; status comes back through atomics.
@@ -291,7 +297,7 @@ tag selects the cue type, so a show written by an older version still loads.
 
 ## Roadmap
 
-The two features you asked to keep the door open for are designed in, not bolted on later:
+Two features are designed in, not bolted on later:
 
 ### MIDI
 

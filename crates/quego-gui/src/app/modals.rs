@@ -2,6 +2,7 @@
 
 use egui::RichText;
 
+use crate::glyph;
 use crate::widgets::Palette;
 
 use super::*;
@@ -210,7 +211,10 @@ impl QuegoApp {
 
                 if let Some(error) = &self.device_form.error {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("⚠ {error}")).color(Palette::METER_HOT));
+                    ui.label(
+                        RichText::new(format!("{} {error}", glyph::WARNING))
+                            .color(Palette::METER_HOT),
+                    );
                 }
 
                 ui.add_space(6.0);
@@ -310,9 +314,19 @@ impl QuegoApp {
                             "Ctrl-Up / Down",
                             "move the selected cue up or down the list",
                         ),
+                        ("Drag", "move a cue to a new place in the list"),
+                        (
+                            "Right-click",
+                            "cut, copy, duplicate, paste or delete a cue, or replace its file",
+                        ),
                         ("Double-click", "fire a cue from the list"),
+                        (
+                            "Ctrl-X / C / V",
+                            "cut, copy or paste a cue; paste lands below the selection",
+                        ),
                         ("Ctrl-S", "save"),
                         ("Ctrl-O", "open a show"),
+                        ("Ctrl-M", "switch between edit and show mode"),
                     ] {
                         ui.label(RichText::new(keys).monospace().strong());
                         ui.label(description);

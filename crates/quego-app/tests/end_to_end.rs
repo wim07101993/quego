@@ -12,10 +12,7 @@ use quego_core::show::{ContinueMode, FadeSpec, LoopMode, Routing};
 use quego_test_support::write_tone;
 
 fn workspace(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("quego-e2e-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    quego_test_support::empty_temp_dir(&format!("quego-e2e-{name}"))
 }
 
 /// Pump the controller until `predicate` holds, up to `timeout`.
@@ -65,6 +62,7 @@ fn plays_a_cue_through_the_real_audio_device() {
     assert!(info.channels >= 1);
 
     let id = controller.add_audio_cue(&tone);
+    controller.wait_for_audio();
     assert!(
         controller.cue_error(id).is_none(),
         "the tone should decode: {:?}",
@@ -181,6 +179,7 @@ fn a_whole_show_runs_end_to_end_silently() {
 
     let sting_id = controller.add_audio_cue(&sting);
     controller.edit_cue(sting_id, |cue| cue.name = "Sting".to_string());
+    controller.wait_for_audio();
 
     // The 44.1 kHz file was converted for the device.
     let clip = controller.cue_clip(bed_id).unwrap();

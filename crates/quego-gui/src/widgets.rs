@@ -1,6 +1,6 @@
 //! Custom widgets: the waveform trim editor and the output meters.
 
-use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2};
+use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2};
 use quego_core::audio::AudioClip;
 use quego_core::units::gain_to_db;
 
@@ -81,7 +81,7 @@ pub fn waveform(
     trim: &TrimPoints,
     playheads: &[f64],
     height: f32,
-) -> (Response, WaveformAction) {
+) -> WaveformAction {
     let width = ui.available_width().max(32.0);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
@@ -90,7 +90,7 @@ pub fn waveform(
 
     let duration = clip.duration();
     if duration <= 0.0 || rect.width() < 4.0 {
-        return (response, WaveformAction::None);
+        return WaveformAction::None;
     }
 
     // Map between time and x, so every hit test below is in the same terms.
@@ -161,7 +161,7 @@ pub fn waveform(
 
     // Interaction: whichever handle is nearer wins the drag, unless the pointer is well
     // clear of both, in which case a click seeks.
-    let action = if let Some(pointer) = response.interact_pointer_pos() {
+    if let Some(pointer) = response.interact_pointer_pos() {
         let seconds = x_to_time(pointer.x);
         let to_start = (pointer.x - start_x).abs();
         let to_end = (pointer.x - end_x).abs();
@@ -182,9 +182,7 @@ pub fn waveform(
         }
     } else {
         WaveformAction::None
-    };
-
-    (response, action)
+    }
 }
 
 /// Draw a horizontal bar of per-channel output meters.
@@ -319,7 +317,7 @@ mod tests {
                 start: 0.5,
                 end: Some(1.5),
             };
-            let (_, action) = waveform(ui, &clip, &trim, &[0.75], 60.0);
+            let action = waveform(ui, &clip, &trim, &[0.75], 60.0);
             assert_eq!(action, WaveformAction::None, "no pointer, no action");
         });
     }
@@ -333,7 +331,7 @@ mod tests {
                 start: 0.0,
                 end: None,
             };
-            let (_, action) = waveform(ui, &clip, &trim, &[], 40.0);
+            let action = waveform(ui, &clip, &trim, &[], 40.0);
             assert_eq!(action, WaveformAction::None);
         });
     }
@@ -347,7 +345,7 @@ mod tests {
                 start: -5.0,
                 end: Some(9_999.0),
             };
-            let _ = waveform(ui, &clip, &trim, &[-1.0, 500.0], 50.0);
+            waveform(ui, &clip, &trim, &[-1.0, 500.0], 50.0);
         });
     }
 
@@ -360,7 +358,7 @@ mod tests {
                 start: 0.0,
                 end: None,
             };
-            let _ = waveform(ui, &clip, &trim, &[], 4.0);
+            waveform(ui, &clip, &trim, &[], 4.0);
         });
     }
 

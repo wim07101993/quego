@@ -8,7 +8,16 @@
 //! can use it without a dependency cycle.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// A fresh, empty directory under the system temp dir, cleared of any previous run's files.
+pub fn empty_temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
+    dir
+}
 
 /// Write a 16-bit PCM WAV of `frames`, one `Vec<i16>` per frame.
 ///

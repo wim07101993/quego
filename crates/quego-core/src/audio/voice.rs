@@ -15,8 +15,6 @@ pub enum RampAction {
     Hold,
     /// Finish the voice.
     Stop,
-    /// Hold the voice at its position.
-    Pause,
 }
 
 /// A gain ramp in progress.
@@ -267,8 +265,7 @@ impl Voice {
     pub fn stop(&mut self, fade: &FadeSpec) {
         let frames = fade.frames(self.sample_rate);
         if frames == 0 {
-            self.finished = true;
-            self.envelope = Envelope::held(0.0);
+            self.cut();
             return;
         }
         // A stop overrides any end fade already running.
@@ -318,9 +315,7 @@ impl Voice {
             self.end_frame.saturating_sub(1).max(self.start_frame),
         );
         // Re-arm the end fade so seeking backwards out of it works as expected.
-        if self.end_fade_frames > 0 {
-            self.end_fade_armed = self.is_final_pass();
-        }
+        self.end_fade_armed = self.is_final_pass();
     }
 
     /// Change looping behaviour mid-playback.
@@ -378,7 +373,6 @@ impl Voice {
                 match action {
                     RampAction::Hold => {}
                     RampAction::Stop => self.finished = true,
-                    RampAction::Pause => self.paused = true,
                 }
             }
 
@@ -431,16 +425,12 @@ impl Voice {
             return;
         }
 
+        let repeat = !self.is_final_pass();
         self.passes_completed += 1;
-        let repeat = match self.loop_mode {
-            LoopMode::Off => false,
-            LoopMode::Forever => true,
-            LoopMode::Times(times) => self.passes_completed < times.max(1),
-        };
 
         if repeat {
             self.position = self.start_frame;
-            self.end_fade_armed = self.end_fade_frames > 0 && self.is_final_pass();
+            self.end_fade_armed = self.is_final_pass();
         } else {
             self.finished = true;
         }

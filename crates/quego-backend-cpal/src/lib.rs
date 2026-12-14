@@ -1,8 +1,8 @@
 //! A [`cpal`]-backed audio output for Quego.
 //!
 //! One implementation covers every desktop platform Quego targets: ALSA and optionally
-//! JACK, PipeWire or PulseAudio on Linux, CoreAudio on macOS, WASAPI and optionally ASIO on
-//! Windows. Which host is used is chosen at startup through
+//! JACK, PipeWire or PulseAudio on Linux, CoreAudio on macOS, WASAPI on Windows. Which host
+//! is used is chosen at startup through
 //! [`StreamRequest::host`](quego_core::backend::StreamRequest::host), so the same binary can
 //! run against the system mixer for a rehearsal and a dedicated multi-output interface for
 //! the show.
@@ -16,8 +16,6 @@
 //! - `realtime` — asks the OS to schedule the audio thread at realtime priority.
 
 #![warn(missing_docs)]
-
-use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{HostId, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
@@ -78,7 +76,14 @@ fn resolve_host(requested: Option<&str>) -> Result<cpal::Host> {
     let Some(name) = requested.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(cpal::default_host());
     };
-    let id: HostId = name.parse().map_err(|error: cpal::Error| {
+    let id = parse_host_id(name)?;
+    cpal::host_from_id(id)
+        .map_err(|error| backend_error(&format!("cannot open host {name}"), error))
+}
+
+/// Turn a host name into its id, listing the hosts this build has when the name is unknown.
+fn parse_host_id(name: &str) -> Result<HostId> {
+    name.parse().map_err(|error: cpal::Error| {
         let available: Vec<String> = cpal::available_hosts()
             .iter()
             .map(|id| id.to_string())
@@ -91,9 +96,7 @@ fn resolve_host(requested: Option<&str>) -> Result<cpal::Host> {
                 None => String::new(),
             }
         ))
-    })?;
-    cpal::host_from_id(id)
-        .map_err(|error| backend_error(&format!("cannot open host {name}"), error))
+    })
 }
 
 /// Find an output device by name, falling back to the host default.
@@ -313,10 +316,7 @@ impl AudioBackend for CpalBackend {
 
     fn output_devices(&self, host: Option<&str>) -> Result<Vec<DeviceDescriptor>> {
         let host_ids: Vec<HostId> = match host.map(str::trim).filter(|h| !h.is_empty()) {
-            Some(name) => vec![
-                name.parse()
-                    .map_err(|_| Error::Backend(format!("unknown audio host {name:?}")))?,
-            ],
+            Some(name) => vec![parse_host_id(name)?],
             None => cpal::available_hosts(),
         };
 
@@ -460,19 +460,14 @@ impl AudioBackend for CpalBackend {
             }
         };
 
-        Ok(Box::new(CpalStream {
-            info,
-            stream: Arc::new(stream),
-        }))
+        Ok(Box::new(CpalStream { info, stream }))
     }
 }
 
 /// A live cpal output stream.
 struct CpalStream {
     info: StreamInfo,
-    /// Held behind an `Arc` so the struct has a stable layout regardless of how the host
-    /// represents its stream; only this struct ever touches it.
-    stream: Arc<cpal::Stream>,
+    stream: cpal::Stream,
 }
 
 // SAFETY: cpal streams are not `Send` on every platform, because some hosts pin a stream to

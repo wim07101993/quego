@@ -11,6 +11,9 @@ rust-version.workspace = true
 default = ["cpal-backend"]
 cpal-backend = ["dep:quego-backend-cpal"]
 jack = ["quego-backend-cpal?/jack"]
+pipewire = ["quego-backend-cpal?/pipewire"]
+pulseaudio = ["quego-backend-cpal?/pulseaudio"]
+realtime = ["quego-backend-cpal?/realtime"]
 opus = ["quego-core/opus"]
 
 [dependencies]

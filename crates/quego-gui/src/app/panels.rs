@@ -156,13 +156,13 @@ impl QuegoApp {
                 }
                 ui.separator();
                 if ui.button("Reload all cue audio").clicked() {
-                    let report = self.session.controller.preload_all();
-                    let message = format!(
-                        "{} cue(s) loaded, {} failed",
-                        report.loaded,
-                        report.failed.len()
-                    );
-                    self.session.controller.notify(NoticeLevel::Info, message);
+                    // Anything that needs loading reports back when it is done.
+                    self.session.controller.load_audio_in_background();
+                    if self.session.controller.audio_files_loading() == 0 {
+                        self.session
+                            .controller
+                            .notify(NoticeLevel::Info, "All cue audio is already loaded");
+                    }
                     ui.close();
                 }
             });
@@ -305,6 +305,11 @@ impl QuegoApp {
                     if ui.button("Add audio cues…").clicked() {
                         self.add_cues(&ctx);
                     }
+                    // With no rows there is nothing to right-click, so the paste a cut of the
+                    // last cue leaves waiting needs a way in of its own.
+                    if self.clipboard.is_some() && ui.button("Paste cue").clicked() {
+                        self.paste_below_selection();
+                    }
                 } else {
                     ui.label(
                         RichText::new("Switch to edit mode to build the show.")
@@ -382,9 +387,7 @@ impl QuegoApp {
                     continue_marker: cue.continue_mode.marker(),
                     playing: self.session.controller.is_cue_playing(cue.id),
                     armed: cue.armed,
-                    // A control cue aimed at a deleted cue is as broken as a missing file.
-                    broken: self.session.controller.cue_error(cue.id).is_some()
-                        || self.session.controller.show().has_missing_target(cue),
+                    broken: self.session.controller.is_cue_broken(cue.id),
                     colour: cue.color.rgb().map(|[r, g, b]| Color32::from_rgb(r, g, b)),
                     is_playhead: index == playhead,
                     is_control: cue.control_params().is_some(),
@@ -394,10 +397,28 @@ impl QuegoApp {
 
         let mut clicked: Option<CueId> = None;
         let mut double_clicked: Option<CueId> = None;
+        let mut menu_choice: Option<(CueId, CueMenuChoice)> = None;
+        let can_paste = self.clipboard.is_some();
+
+        // A cue can be dragged to a new place in the list, except in show mode, which locks
+        // the order like every other edit.
+        let editable = self.editable();
+        let dragged: Option<CueId> = editable
+            .then(|| egui::DragAndDrop::payload::<CueId>(&ctx).map(|id| *id))
+            .flatten();
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        // Where the dragged cue would land: the index of the cue it would sit above, or the
+        // cue count to land below the last one.
+        let mut drop_before: Option<usize> = None;
+        let cue_count = rows.len();
 
         TableBuilder::new(ui)
             .striped(true)
-            .sense(egui::Sense::click())
+            .sense(if editable {
+                egui::Sense::click_and_drag()
+            } else {
+                egui::Sense::click()
+            })
             .column(Column::exact(18.0)) // playhead
             .column(Column::exact(52.0)) // number
             .column(Column::remainder().at_least(120.0)) // name
@@ -414,12 +435,50 @@ impl QuegoApp {
                     });
                 }
             })
-            .body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
-                    let data = &rows[row.index()];
-                    row.set_selected(self.selected == Some(data.id));
+            .body(|mut body| {
+                // Rows are picked up and moved, so pressing on a name must not start selecting
+                // its text instead.
+                body.ui_mut().style_mut().interaction.selectable_labels = false;
+                let viewport = body.ui_mut().clip_rect();
+                let painter = body.ui_mut().painter().clone();
+                let row_gap = body.ui_mut().spacing().item_spacing.y;
+                let pointer = dragged
+                    .and(pointer)
+                    .filter(|pointer| viewport.x_range().contains(pointer.x));
 
+                // Holding a cue near the top or bottom edge scrolls the list, so it can be
+                // carried past what is on screen.
+                if let Some(pointer) = pointer {
+                    let speed = if pointer.y < viewport.top() + row_height {
+                        row_height / 2.0
+                    } else if pointer.y > viewport.bottom() - row_height {
+                        -row_height / 2.0
+                    } else {
+                        0.0
+                    };
+                    if speed != 0.0 {
+                        body.ui_mut().scroll_with_delta_animation(
+                            egui::vec2(0.0, speed),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                        ctx.request_repaint();
+                    }
+                }
+
+                body.rows(row_height, rows.len(), |mut row| {
+                    let index = row.index();
+                    let data = &rows[index];
+                    row.set_selected(self.selected == Some(data.id));
+                    // The cue being carried stays lit, so it is clear what is moving.
+                    if dragged == Some(data.id) {
+                        row.set_hovered(true);
+                    }
+
+                    // Where the row really is. The row's response is not it: its area reaches
+                    // into the next row.
+                    let mut row_rect = egui::Rect::NOTHING;
                     row.col(|ui| {
+                        row_rect = ui.max_rect();
                         if data.is_playhead {
                             ui.label(RichText::new(glyph::PLAYHEAD).color(Palette::HANDLE));
                         } else if data.playing {
@@ -478,24 +537,67 @@ impl QuegoApp {
                     });
 
                     let response = row.response();
-                    if response.clicked() {
+                    if editable {
+                        response.dnd_set_drag_payload(data.id);
+                    }
+                    if let Some(pointer) = pointer {
+                        // Each row owns the band from halfway into the gap above it to halfway
+                        // into the gap below, and the last row also everything under it.
+                        let top = row_rect.top() - row_gap / 2.0;
+                        let bottom = row_rect.bottom() + row_gap / 2.0;
+                        let is_last = index + 1 == cue_count;
+                        let in_band = pointer.y >= top.max(viewport.top())
+                            && (is_last || pointer.y < bottom.min(viewport.bottom()));
+                        if in_band {
+                            let below = pointer.y >= row_rect.center().y;
+                            drop_before = Some(if below { index + 1 } else { index });
+                            painter.hline(
+                                viewport.x_range(),
+                                if below { bottom } else { top },
+                                egui::Stroke::new(2.0, Palette::HANDLE),
+                            );
+                        }
+                    }
+                    // A right-click selects the row as well, so it is clear which cue the
+                    // menu is about.
+                    if response.clicked() || response.secondary_clicked() {
                         clicked = Some(data.id);
                     }
                     if response.double_clicked() {
                         double_clicked = Some(data.id);
                     }
+                    response.context_menu(|ui| {
+                        let is_audio = !data.is_control;
+                        if let Some(choice) = cue_context_menu(ui, editable, can_paste, is_audio) {
+                            menu_choice = Some((data.id, choice));
+                        }
+                    });
                 });
             });
 
         if let Some(id) = clicked {
             self.select_cue(id);
         }
+        if let Some(before) = drop_before
+            && ctx.input(|input| input.pointer.any_released())
+            && let Some(id) = egui::DragAndDrop::take_payload::<CueId>(&ctx)
+        {
+            self.move_cue_before(*id, before);
+        }
         if let Some(id) = double_clicked {
             // Double-click fires the cue, the way a sound operator expects from a list.
-            if let Err(error) = self.session.controller.fire(id) {
-                self.session
-                    .controller
-                    .notify(NoticeLevel::Warning, error.to_string());
+            self.fire_cue(id);
+        }
+        if let Some((id, choice)) = menu_choice {
+            // The menu belongs to the row it was opened on, whatever is selected by now.
+            self.select_cue(id);
+            match choice {
+                CueMenuChoice::Cut => self.cut_selected(&ctx),
+                CueMenuChoice::Copy => self.copy_selected(&ctx),
+                CueMenuChoice::Duplicate => self.duplicate_selected(),
+                CueMenuChoice::Paste => self.paste_below_selection(),
+                CueMenuChoice::Delete => self.delete_selected(),
+                CueMenuChoice::ReplaceFile => self.pick_replacement_file(&ctx, id),
             }
         }
     }
@@ -706,9 +808,10 @@ impl QuegoApp {
                         _ => Palette::PLAYHEAD,
                     };
                     let label = if status.phase == VoicePhase::PreWait {
-                        let remaining =
-                            status.pre_wait_remaining as f64 / status.sample_rate.max(1) as f64;
-                        format!("waiting {}", format_time(remaining))
+                        format!(
+                            "waiting {}",
+                            format_time(status.pre_wait_remaining_seconds())
+                        )
                     } else {
                         status.phase.label().to_string()
                     };
@@ -742,9 +845,11 @@ impl QuegoApp {
                 }
                 None => {
                     ui.label(
-                        RichText::new("Space fires the next cue · Esc panics · ? for shortcuts")
-                            .weak()
-                            .small(),
+                        RichText::new(
+                            "Space fires the next cue · Esc panics · shortcuts are under Help",
+                        )
+                        .weak()
+                        .small(),
                     );
                 }
             }
@@ -756,6 +861,17 @@ impl QuegoApp {
                         .weak()
                         .small(),
                 );
+                let loading = self.session.controller.audio_files_loading();
+                if loading > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "decoding {loading} file{}",
+                            if loading == 1 { "" } else { "s" }
+                        ))
+                        .small(),
+                    );
+                    ui.spinner();
+                }
                 let dropouts = self.session.controller.status().xruns;
                 if dropouts > 0 {
                     ui.label(
@@ -767,4 +883,74 @@ impl QuegoApp {
             });
         });
     }
+}
+
+/// What was picked from the menu a right-click on a cue opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CueMenuChoice {
+    Cut,
+    Copy,
+    Duplicate,
+    Paste,
+    Delete,
+    ReplaceFile,
+}
+
+/// Draw the menu a right-click on a cue opens, returning what was picked.
+///
+/// Everything but Copy changes the show, so in show mode those entries are greyed out rather
+/// than hidden: the menu keeps its shape, and says why they cannot be used.
+fn cue_context_menu(
+    ui: &mut Ui,
+    editable: bool,
+    can_paste: bool,
+    is_audio: bool,
+) -> Option<CueMenuChoice> {
+    const LOCKED: &str = "Switch to edit mode to change the show";
+    let mut choice = None;
+    let mut item = |ui: &mut Ui,
+                    label: &str,
+                    key: Option<egui::KeyboardShortcut>,
+                    picked: CueMenuChoice,
+                    why_not: Option<&str>| {
+        let mut button = egui::Button::new(label);
+        if let Some(key) = key {
+            button = button.shortcut_text(ui.ctx().format_shortcut(&key));
+        }
+        let button = ui.add_enabled(why_not.is_none(), button);
+        if let Some(why_not) = why_not {
+            button.on_disabled_hover_text(why_not);
+        } else if button.clicked() {
+            choice = Some(picked);
+            ui.close();
+        }
+    };
+    let locked = (!editable).then_some(LOCKED);
+    let command = |key| Some(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key));
+
+    item(ui, "Cut", command(egui::Key::X), CueMenuChoice::Cut, locked);
+    item(ui, "Copy", command(egui::Key::C), CueMenuChoice::Copy, None);
+    item(ui, "Duplicate", None, CueMenuChoice::Duplicate, locked);
+    let paste_blocked = locked.or((!can_paste).then_some("Cut or copy a cue first"));
+    item(
+        ui,
+        "Paste",
+        command(egui::Key::V),
+        CueMenuChoice::Paste,
+        paste_blocked,
+    );
+    ui.separator();
+    if is_audio {
+        item(
+            ui,
+            "Replace audio file…",
+            None,
+            CueMenuChoice::ReplaceFile,
+            locked,
+        );
+        ui.separator();
+    }
+    let delete = egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Delete);
+    item(ui, "Delete", Some(delete), CueMenuChoice::Delete, locked);
+    choice
 }

@@ -3,14 +3,13 @@
 //! The portable heart of Quego, a cue-based sound playback application for theatre and
 //! live performance. This crate holds the show document, the audio engine and the
 //! controller that frontends drive. It contains no user interface and no platform-specific
-//! audio code, so the same core runs behind the graphical frontend, the terminal frontend,
-//! and any future one.
+//! audio code, so the same core runs behind the graphical frontend and any future one.
 //!
 //! ## Layers
 //!
 //! ```text
-//!   frontends      quego-gui (egui)        quego-tui (ratatui)
-//!                          \                    /
+//!   frontend                       quego-gui (egui)
+//!                                      |
 //!   application                    quego-app
 //!                                      |
 //!   this crate     Controller -> Engine -> Renderer -> Voice

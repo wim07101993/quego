@@ -191,6 +191,17 @@ pub enum LoopMode {
     Times(u32),
 }
 
+impl LoopMode {
+    /// Short label for menus, e.g. `forever` or `3 times`.
+    pub fn label(self) -> String {
+        match self {
+            LoopMode::Off => "off".to_string(),
+            LoopMode::Forever => "forever".to_string(),
+            LoopMode::Times(times) => format!("{times} times"),
+        }
+    }
+}
+
 /// What the cue list does after this cue is triggered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -632,16 +643,6 @@ pub enum CuePayload {
     Control(ControlCue),
 }
 
-impl CuePayload {
-    /// Short label describing the cue type.
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            CuePayload::Audio(_) => "Audio",
-            CuePayload::Control(_) => "Control",
-        }
-    }
-}
-
 /// A single cue in the show.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
@@ -764,6 +765,16 @@ impl Cue {
         }
         "(untitled cue)".to_string()
     }
+
+    /// The display name led by the cue number when there is one, e.g. `12 Thunder`.
+    pub fn numbered_name(&self) -> String {
+        let name = self.display_name();
+        if self.number.trim().is_empty() {
+            name
+        } else {
+            format!("{} {}", self.number, name)
+        }
+    }
 }
 
 /// Audio device preferences remembered with the show, so a rig comes back as it was left.
@@ -845,14 +856,7 @@ impl Show {
         match control.target {
             None => "everything playing".to_string(),
             Some(id) => match self.cue(id) {
-                Some(target) => {
-                    let name = target.display_name();
-                    if target.number.trim().is_empty() {
-                        name
-                    } else {
-                        format!("{} {}", target.number, name)
-                    }
-                }
+                Some(target) => target.numbered_name(),
                 None => "(missing cue)".to_string(),
             },
         }
@@ -901,10 +905,7 @@ impl Show {
     /// Read a show from disk.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let text = std::fs::read_to_string(path).map_err(|source| Error::io(path, source))?;
         Self::from_json(&text)
     }
 
@@ -915,15 +916,9 @@ impl Show {
         self.version = SHOW_FORMAT_VERSION;
         let text = self.to_json()?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|source| Error::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+            std::fs::create_dir_all(parent).map_err(|source| Error::io(parent, source))?;
         }
-        std::fs::write(path, text).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })
+        std::fs::write(path, text).map_err(|source| Error::io(path, source))
     }
 
     /// Append `.quego` unless `path` already carries it.
@@ -959,13 +954,8 @@ impl Show {
     }
 
     /// Append a cue, giving it a number if it does not have one.
-    pub fn push_cue(&mut self, mut cue: Cue) -> CueId {
-        if cue.number.trim().is_empty() {
-            cue.number = self.next_number();
-        }
-        let id = cue.id;
-        self.cues.push(cue);
-        id
+    pub fn push_cue(&mut self, cue: Cue) -> CueId {
+        self.insert_cue(self.cues.len(), cue)
     }
 
     /// Insert a cue at `index`, giving it a number if it does not have one.

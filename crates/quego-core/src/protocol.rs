@@ -201,6 +201,14 @@ impl VoiceStatus {
         self.end_frame.saturating_sub(self.frame) as f64 / self.sample_rate as f64
     }
 
+    /// Seconds of pre-wait still to run.
+    pub fn pre_wait_remaining_seconds(&self) -> f64 {
+        if self.sample_rate == 0 {
+            return 0.0;
+        }
+        self.pre_wait_remaining as f64 / self.sample_rate as f64
+    }
+
     /// Length of the trimmed region in seconds.
     pub fn duration(&self) -> f64 {
         if self.sample_rate == 0 {

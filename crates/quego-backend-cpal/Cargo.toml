@@ -19,4 +19,3 @@ realtime = ["cpal/realtime"]
 quego-core.workspace = true
 cpal = "0.18"
 log.workspace = true
-thiserror.workspace = true

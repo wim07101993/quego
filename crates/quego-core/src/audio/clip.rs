@@ -142,11 +142,7 @@ impl AudioClip {
 
     /// Clip length in seconds.
     pub fn duration(&self) -> f64 {
-        if self.sample_rate == 0 {
-            0.0
-        } else {
-            self.frames as f64 / self.sample_rate as f64
-        }
+        self.time_at(self.frames)
     }
 
     /// Convert a time in seconds to a frame index, clamped to the clip.

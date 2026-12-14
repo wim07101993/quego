@@ -7,9 +7,7 @@ use std::time::Duration;
 use egui::{RichText, Ui};
 use quego_app::{Session, open_show_into};
 use quego_core::controller::{Controller, NormalizeTarget, NoticeLevel};
-use quego_core::show::{
-    ControlAction, Cue, CueId, FadeCurve, FadeSpec, SHOW_EXTENSION, SHOW_FILE_KIND,
-};
+use quego_core::show::{ControlAction, Cue, CueId, FadeSpec, SHOW_EXTENSION, SHOW_FILE_KIND};
 
 mod inspector;
 mod modals;
@@ -17,9 +15,6 @@ mod panels;
 
 /// How often to redraw. Enough for meters to look continuous.
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
-
-/// Meter fall-back per frame.
-const METER_DECAY: f32 = 0.82;
 
 /// Fade used by the "stop all" button, in seconds.
 const STOP_ALL_FADE: f64 = 2.0;
@@ -50,6 +45,11 @@ struct Keys {
     home: bool,
     m: bool,
     delete: bool,
+    /// The platform's cut, copy and paste commands: Ctrl-X, C and V. eframe reports these as
+    /// events of their own rather than as key presses.
+    cut: bool,
+    copy: bool,
+    paste: bool,
 }
 
 /// A pending device change being assembled in the audio dialog.
@@ -88,6 +88,8 @@ enum DialogOutcome {
     SaveAs(PathBuf),
     OpenShow(PathBuf),
     AddCues(Vec<PathBuf>),
+    /// A new file for an audio cue.
+    ReplaceFile(CueId, PathBuf),
 }
 
 /// The graphical frontend.
@@ -107,6 +109,8 @@ pub struct QuegoApp {
     quit_when_saved: bool,
     /// Whether the show is being built or run.
     mode: Mode,
+    /// The cue last cut or copied, ready to be pasted.
+    clipboard: Option<Cue>,
 }
 
 impl QuegoApp {
@@ -124,6 +128,7 @@ impl QuegoApp {
             dialog: None,
             quit_when_saved: false,
             mode: Mode::Edit,
+            clipboard: None,
         }
     }
 
@@ -190,6 +195,48 @@ impl QuegoApp {
         {
             self.select_cue(copy);
         }
+    }
+
+    /// Put a copy of the selected cue on the clipboard.
+    ///
+    /// Its number and name go on the system clipboard as well. Besides being handy in a cue
+    /// sheet, that is what makes Ctrl-V work at all: eframe only reports it while the system
+    /// clipboard holds some text.
+    ///
+    /// Allowed in show mode too: it changes nothing, and pasting is what is locked.
+    fn copy_selected(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.selected
+            && let Some(copy) = self.session.controller.copy_cue(id)
+        {
+            ctx.copy_text(copy.numbered_name());
+            self.clipboard = Some(copy);
+        }
+    }
+
+    /// Put the selected cue on the clipboard and delete it from the list.
+    fn cut_selected(&mut self, ctx: &egui::Context) {
+        if !self.editable() {
+            return;
+        }
+        self.copy_selected(ctx);
+        self.delete_selected();
+    }
+
+    /// Paste the clipboard's cue below the selected cue, or at the end of the list when
+    /// nothing is selected, and select it.
+    fn paste_below_selection(&mut self) {
+        if !self.editable() {
+            return;
+        }
+        let Some(cue) = self.clipboard.clone() else {
+            return;
+        };
+        let index = self
+            .selected
+            .and_then(|id| self.session.controller.show().index_of(id))
+            .map_or(self.session.controller.cues().len(), |index| index + 1);
+        let id = self.session.controller.paste_cue(index, cue);
+        self.select_cue(id);
     }
 
     /// Set every cue's level to the current normalisation target.
@@ -264,14 +311,10 @@ impl QuegoApp {
     fn tick(&mut self) {
         self.session.controller.tick();
 
-        let peaks = &self.session.controller.status().channel_peaks;
-        if self.meters.len() != peaks.len() {
-            self.meters = peaks.clone();
-        } else {
-            for (meter, peak) in self.meters.iter_mut().zip(peaks) {
-                *meter = (*meter * METER_DECAY).max(*peak);
-            }
-        }
+        quego_app::decay_meters(
+            &mut self.meters,
+            &self.session.controller.status().channel_peaks,
+        );
 
         // Keep the selection pointing at a cue that still exists.
         if self
@@ -319,9 +362,14 @@ impl QuegoApp {
     }
 
     fn fire_selected(&mut self) {
-        if let Some(id) = self.selected
-            && let Err(error) = self.session.controller.fire(id)
-        {
+        if let Some(id) = self.selected {
+            self.fire_cue(id);
+        }
+    }
+
+    /// Fire one cue, telling the operator if it cannot play.
+    fn fire_cue(&mut self, id: CueId) {
+        if let Err(error) = self.session.controller.fire(id) {
             self.session
                 .controller
                 .notify(NoticeLevel::Warning, error.to_string());
@@ -330,13 +378,7 @@ impl QuegoApp {
 
     fn stop_selected(&mut self) {
         if let Some(id) = self.selected {
-            let fade = self
-                .session
-                .controller
-                .cue(id)
-                .and_then(|cue| cue.audio_params())
-                .map(|audio| audio.fade_out)
-                .unwrap_or_else(FadeSpec::instant);
+            let fade = self.session.controller.cue_fade_out(id);
             self.session.controller.stop_cue(id, fade);
         }
     }
@@ -422,6 +464,12 @@ impl QuegoApp {
                     self.select_cue(id);
                 }
             }
+            // Show mode may have been switched on while the dialog was up.
+            DialogOutcome::ReplaceFile(id, path) => {
+                if self.editable() {
+                    self.session.controller.replace_audio_file(id, path);
+                }
+            }
         }
     }
 
@@ -474,6 +522,29 @@ impl QuegoApp {
         });
     }
 
+    /// Ask for a new audio file for cue `id`, starting in the folder of its current one,
+    /// which is where a new version of a sound usually lands.
+    fn pick_replacement_file(&mut self, ctx: &egui::Context, id: CueId) {
+        if !self.editable() {
+            return;
+        }
+        let Some(current) = self.session.controller.resolved_path(id) else {
+            return;
+        };
+        self.spawn_dialog(ctx, move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title("Replace audio file")
+                .add_filter("Audio files", Controller::audio_extensions())
+                .add_filter("All files", &["*"]);
+            if let Some(folder) = current.parent().filter(|folder| folder.is_dir()) {
+                dialog = dialog.set_directory(folder);
+            }
+            dialog
+                .pick_file()
+                .map(|path| DialogOutcome::ReplaceFile(id, path))
+        });
+    }
+
     /// Move the selection up or down the cue list.
     fn move_selection(&mut self, delta: i32) {
         let cues = self.session.controller.cues();
@@ -506,6 +577,24 @@ impl QuegoApp {
             return;
         }
         self.session.controller.move_cue(index, target as usize);
+        // The playhead marks a place in the list, so it has to follow the cue, or GO would
+        // fire whichever cue slid into the old place instead of the highlighted one.
+        self.select_cue(id);
+    }
+
+    /// Move a cue so that it sits just above the cue now at `before`, or at the end of the
+    /// list when `before` is the cue count. This is where dragging a cue drops it.
+    fn move_cue_before(&mut self, id: CueId, before: usize) {
+        if !self.editable() {
+            return;
+        }
+        let Some(from) = self.session.controller.show().index_of(id) else {
+            return;
+        };
+        // Taking the cue out closes the list up, so every place below it moves up by one.
+        let to = if before > from { before - 1 } else { before };
+        self.session.controller.move_cue(from, to);
+        self.select_cue(id);
     }
 
     /// Open the audio device dialog, pre-filled with what is currently open.
@@ -567,7 +656,26 @@ impl QuegoApp {
             home: input.key_pressed(egui::Key::Home),
             m: input.key_pressed(egui::Key::M),
             delete: input.key_pressed(egui::Key::Delete),
+            cut: input.events.iter().any(|e| matches!(e, egui::Event::Cut)),
+            copy: input.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+            paste: input
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(_))),
         });
+
+        if keys.cut {
+            self.cut_selected(ctx);
+        }
+        if keys.copy {
+            self.copy_selected(ctx);
+        }
+        // The text that came with the paste is not used: what is pasted is the cue last cut
+        // or copied in Quego, exactly as from the menu. See `copy_selected` for why there is
+        // any text at all.
+        if keys.paste {
+            self.paste_below_selection();
+        }
 
         if keys.command {
             if keys.m {
@@ -577,17 +685,15 @@ impl QuegoApp {
             if keys.s {
                 self.save(ctx);
             }
-            if keys.o && self.editable() {
+            if keys.o {
                 self.open_show(ctx);
             }
             // Ctrl with the arrows reorders the selected cue rather than moving between them.
-            if self.editable() {
-                if keys.up {
-                    self.reorder_selection(-1);
-                }
-                if keys.down {
-                    self.reorder_selection(1);
-                }
+            if keys.up {
+                self.reorder_selection(-1);
+            }
+            if keys.down {
+                self.reorder_selection(1);
             }
             return;
         }
@@ -674,12 +780,6 @@ impl eframe::App for QuegoApp {
 }
 
 impl QuegoApp {
-    // -- toolbar -----------------------------------------------------------------------
-
-    // -- cue list ----------------------------------------------------------------------
-
-    // -- inspector ---------------------------------------------------------------------
-
     /// A picker for what normalisation should aim at.
     ///
     /// The choice is remembered for the session, since a whole show is normally normalised
@@ -719,58 +819,6 @@ impl QuegoApp {
             );
         self.normalize_target = target;
     }
-
-    /// A duration box and a curve picker for one fade.
-    fn fade_controls(
-        &mut self,
-        ui: &mut Ui,
-        id: CueId,
-        salt: &str,
-        fade: FadeSpec,
-        is_fade_in: bool,
-    ) {
-        ui.horizontal(|ui| {
-            let mut seconds = fade.seconds;
-            let changed_time = ui
-                .add(
-                    egui::DragValue::new(&mut seconds)
-                        .speed(0.1)
-                        .range(0.0..=600.0)
-                        .suffix(" s")
-                        .fixed_decimals(2),
-                )
-                .changed();
-
-            let mut curve = fade.curve;
-            egui::ComboBox::from_id_salt(salt)
-                .selected_text(curve.label())
-                .show_ui(ui, |ui| {
-                    for option in FadeCurve::ALL {
-                        ui.selectable_value(&mut curve, option, option.label());
-                    }
-                });
-
-            if changed_time || curve != fade.curve {
-                self.session.controller.edit_cue(id, |cue| {
-                    if let Some(audio) = cue.audio_params_mut() {
-                        let target = if is_fade_in {
-                            &mut audio.fade_in
-                        } else {
-                            &mut audio.fade_out
-                        };
-                        target.seconds = seconds;
-                        target.curve = curve;
-                    }
-                });
-            }
-        });
-    }
-
-    // -- transport ---------------------------------------------------------------------
-
-    // -- status ------------------------------------------------------------------------
-
-    // -- modals ------------------------------------------------------------------------
 }
 
 /// Format a fade time for the cue list's narrow columns.
@@ -827,17 +875,14 @@ mod tests {
     }
 
     fn workspace(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("quego-gui-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        quego_test_support::empty_temp_dir(&format!("quego-gui-{name}"))
     }
 
     /// An app on a silent engine, so no audio device is needed.
     fn app() -> QuegoApp {
         let mut args = quego_app::SessionArgs::default();
         args.audio.backend = quego_app::BackendKind::Null;
-        QuegoApp::new(Session::start(&args, None).unwrap())
+        QuegoApp::new(Session::start(&args).unwrap())
     }
 
     #[test]
@@ -1195,6 +1240,494 @@ mod tests {
         }
 
         app.session.controller.panic();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app whose cues are named, in order, after `names`.
+    fn app_with_named_cues(test: &str, names: &[&str]) -> (QuegoApp, std::path::PathBuf) {
+        let (mut app, dir) = app_with_cues(test, names.len());
+        let ids: Vec<CueId> = app.session.controller.cues().iter().map(|c| c.id).collect();
+        for (id, name) in ids.into_iter().zip(names) {
+            app.session
+                .controller
+                .edit_cue(id, |cue| cue.name = name.to_string());
+        }
+        (app, dir)
+    }
+
+    fn cue_names(app: &QuegoApp) -> Vec<String> {
+        app.session
+            .controller
+            .cues()
+            .iter()
+            .map(|cue| cue.name.clone())
+            .collect()
+    }
+
+    /// Draw the cue list for one headless frame, fed `events` as if from a mouse, and return
+    /// what was painted.
+    fn cue_list_frame(
+        app: &mut QuegoApp,
+        ctx: &egui::Context,
+        frame: &mut u32,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        *frame += 1;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            time: Some(f64::from(*frame) / 60.0),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.draw_cue_list(ui));
+        })
+        .shapes
+    }
+
+    /// Draw the cue list until its layout has settled, and return what was painted.
+    ///
+    /// A table spends its first frame measuring its columns, so rows are not yet where they
+    /// will stay.
+    fn settled_cue_list(
+        app: &mut QuegoApp,
+        ctx: &egui::Context,
+        frame: &mut u32,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        for _ in 0..3 {
+            cue_list_frame(app, ctx, frame, vec![]);
+        }
+        cue_list_frame(app, ctx, frame, vec![])
+    }
+
+    /// The centre of the painted text `wanted`, which is how a test finds a row to press on.
+    fn text_centre(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> egui::Pos2 {
+        find_text(shapes, wanted).unwrap_or_else(|| panic!("{wanted:?} is not on screen"))
+    }
+
+    /// The centre of the painted text `wanted`, or `None` when it is not on screen.
+    fn find_text(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Pos2> {
+        fn find(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == wanted => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, wanted)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|clipped| find(&clipped.shape, wanted))
+    }
+
+    /// Press on the row named `name`, carry it to where `drop_at` points on the painted list,
+    /// and let go: one frame per step, the way a mouse would.
+    fn drag_row(
+        app: &mut QuegoApp,
+        name: &str,
+        drop_at: impl FnOnce(&[egui::epaint::ClippedShape]) -> egui::Pos2,
+    ) {
+        let ctx = egui::Context::default();
+        let mut frame = 0;
+        let shapes = settled_cue_list(app, &ctx, &mut frame);
+        let start = text_centre(&shapes, name);
+        let target = drop_at(&shapes);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+
+        cue_list_frame(
+            app,
+            &ctx,
+            &mut frame,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        cue_list_frame(app, &ctx, &mut frame, vec![button(start, true)]);
+        for step in 1..=10 {
+            let pos = start.lerp(target, step as f32 / 10.0);
+            cue_list_frame(app, &ctx, &mut frame, vec![egui::Event::PointerMoved(pos)]);
+        }
+        cue_list_frame(app, &ctx, &mut frame, vec![button(target, false)]);
+        cue_list_frame(app, &ctx, &mut frame, vec![]);
+    }
+
+    /// The line between two rows: every row's label sits at the same height within it, so
+    /// halfway between two labels is halfway between their rows.
+    fn between(
+        upper: &'static str,
+        lower: &'static str,
+    ) -> impl FnOnce(&[egui::epaint::ClippedShape]) -> egui::Pos2 {
+        move |shapes| text_centre(shapes, upper).lerp(text_centre(shapes, lower), 0.5)
+    }
+
+    /// Move the pointer to `pos` and press and release `button` there, a frame per step.
+    fn click(
+        app: &mut QuegoApp,
+        ctx: &egui::Context,
+        frame: &mut u32,
+        pos: egui::Pos2,
+        button: egui::PointerButton,
+    ) {
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        cue_list_frame(app, ctx, frame, vec![egui::Event::PointerMoved(pos)]);
+        cue_list_frame(app, ctx, frame, vec![event(true)]);
+        cue_list_frame(app, ctx, frame, vec![event(false)]);
+    }
+
+    /// Right-click the row named `row` and click `item` in the menu that opens.
+    fn pick_from_cue_menu(app: &mut QuegoApp, row: &str, item: &str) {
+        let ctx = egui::Context::default();
+        let mut frame = 0;
+        let shapes = open_cue_menu(app, &ctx, &mut frame, row);
+        let item = text_centre(&shapes, item);
+        click(app, &ctx, &mut frame, item, egui::PointerButton::Primary);
+        settled_cue_list(app, &ctx, &mut frame);
+    }
+
+    /// Right-click the row named `row`, and return what was painted once the menu is open.
+    fn open_cue_menu(
+        app: &mut QuegoApp,
+        ctx: &egui::Context,
+        frame: &mut u32,
+        row: &str,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = settled_cue_list(app, ctx, frame);
+        let row = text_centre(&shapes, row);
+        click(app, ctx, frame, row, egui::PointerButton::Secondary);
+        settled_cue_list(app, ctx, frame)
+    }
+
+    #[test]
+    fn only_audio_cues_offer_to_replace_their_file() {
+        let (mut app, dir) = app_with_named_cues("menu-replace", &["A"]);
+        let target = app.session.controller.cues()[0].id;
+        app.session
+            .controller
+            .add_cue(Cue::control(ControlAction::Stop, Some(target)));
+        let ctx = egui::Context::default();
+        let mut frame = 0;
+
+        let audio_menu = open_cue_menu(&mut app, &ctx, &mut frame, "A");
+        assert!(find_text(&audio_menu, "Replace audio file…").is_some());
+
+        let ctx = egui::Context::default();
+        let control_menu = open_cue_menu(&mut app, &ctx, &mut frame, "Stop » 1 A");
+        assert!(
+            find_text(&control_menu, "Cut").is_some(),
+            "the menu is open"
+        );
+        assert!(find_text(&control_menu, "Replace audio file…").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_picked_for_a_cue_replaces_its_audio() {
+        let (mut app, dir) = app_with_named_cues("dialog-replace", &["A"]);
+        let ctx = egui::Context::default();
+        let id = app.session.controller.cues()[0].id;
+        let new = dir.join("new.wav");
+        write_cue_wav(&new, 0.5);
+
+        app.apply_dialog(&ctx, DialogOutcome::ReplaceFile(id, new.clone()));
+
+        assert_eq!(app.session.controller.resolved_path(id), Some(new));
+        assert_eq!(cue_names(&app), ["A"], "the name the operator gave stays");
+        app.session.controller.wait_for_audio();
+        assert!((app.session.controller.cue_file_duration(id).unwrap() - 0.5).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The dialog outlives the frame that opened it, and show mode may be on by the time a
+    /// file is picked.
+    #[test]
+    fn a_file_picked_after_switching_to_show_mode_is_not_applied() {
+        let (mut app, dir) = app_with_named_cues("dialog-replace-locked", &["A"]);
+        let ctx = egui::Context::default();
+        let id = app.session.controller.cues()[0].id;
+        let before = app.session.controller.resolved_path(id);
+        app.toggle_mode();
+
+        app.apply_dialog(&ctx, DialogOutcome::ReplaceFile(id, dir.join("new.wav")));
+
+        assert_eq!(app.session.controller.resolved_path(id), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_and_paste_from_the_right_click_menu() {
+        let (mut app, dir) = app_with_named_cues("menu-copy-paste", &["A", "B", "C"]);
+        let original = app.session.controller.cues()[1].id;
+
+        pick_from_cue_menu(&mut app, "B", "Copy");
+        assert_eq!(
+            app.selected,
+            Some(original),
+            "right-clicking selects the row"
+        );
+        pick_from_cue_menu(&mut app, "C", "Paste");
+
+        assert_eq!(cue_names(&app), ["A", "B", "C", "B"]);
+        let pasted = app.session.controller.cues()[3].id;
+        assert_ne!(pasted, original, "a copy is a new cue");
+        assert_eq!(app.selected, Some(pasted), "the pasted cue is selected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_right_click_menu_cuts_duplicates_and_deletes() {
+        let (mut app, dir) = app_with_named_cues("menu-edits", &["A", "B", "C"]);
+        let a = app.session.controller.cues()[0].id;
+
+        pick_from_cue_menu(&mut app, "A", "Cut");
+        assert_eq!(cue_names(&app), ["B", "C"]);
+        pick_from_cue_menu(&mut app, "C", "Paste");
+        assert_eq!(cue_names(&app), ["B", "C", "A"]);
+        assert_eq!(
+            app.session.controller.cues()[2].id,
+            a,
+            "a cut cue is moved, not copied"
+        );
+
+        pick_from_cue_menu(&mut app, "B", "Duplicate");
+        assert_eq!(cue_names(&app), ["B", "B", "C", "A"]);
+        pick_from_cue_menu(&mut app, "C", "Delete");
+        assert_eq!(cue_names(&app), ["B", "B", "A"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_mode_greys_out_the_menu_entries_that_edit() {
+        let (mut app, dir) = app_with_named_cues("menu-locked", &["A", "B"]);
+        app.toggle_mode();
+
+        pick_from_cue_menu(&mut app, "A", "Delete");
+        pick_from_cue_menu(&mut app, "A", "Cut");
+        assert_eq!(cue_names(&app), ["A", "B"]);
+
+        // Copy changes nothing, so it still works, ready for edit mode.
+        pick_from_cue_menu(&mut app, "A", "Copy");
+        assert!(app.clipboard.is_some());
+        pick_from_cue_menu(&mut app, "B", "Paste");
+        assert_eq!(cue_names(&app), ["A", "B"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run the app's keyboard handling for one frame with `events` as the input, and return
+    /// what it asked of the platform, such as text for the system clipboard.
+    fn key_frame(
+        app: &mut QuegoApp,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::PlatformOutput {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.handle_keys(ui.ctx()))
+            .platform_output
+    }
+
+    #[test]
+    fn ctrl_x_c_and_v_cut_copy_and_paste_the_selected_cue() {
+        let (mut app, dir) = app_with_named_cues("keys-clipboard", &["A", "B", "C"]);
+        let ctx = egui::Context::default();
+        app.select_cue(app.session.controller.cues()[1].id);
+
+        let output = key_frame(&mut app, &ctx, vec![egui::Event::Copy]);
+        assert!(
+            output
+                .commands
+                .contains(&egui::OutputCommand::CopyText("2 B".to_string())),
+            "the system clipboard gets the cue's number and name: {:?}",
+            output.commands
+        );
+        assert_eq!(cue_names(&app), ["A", "B", "C"], "copying changes nothing");
+
+        // Whatever text came with it, Ctrl-V pastes the cue copied in Quego.
+        key_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Paste("hello".to_string())],
+        );
+        assert_eq!(cue_names(&app), ["A", "B", "B", "C"]);
+
+        app.select_cue(app.session.controller.cues()[0].id);
+        key_frame(&mut app, &ctx, vec![egui::Event::Cut]);
+        assert_eq!(cue_names(&app), ["B", "B", "C"]);
+        app.select_cue(app.session.controller.cues()[2].id);
+        key_frame(&mut app, &ctx, vec![egui::Event::Paste("1 A".to_string())]);
+        assert_eq!(cue_names(&app), ["B", "B", "C", "A"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_mode_lets_ctrl_c_copy_but_not_cut_or_paste() {
+        let (mut app, dir) = app_with_named_cues("keys-locked", &["A", "B"]);
+        let ctx = egui::Context::default();
+        app.select_cue(app.session.controller.cues()[0].id);
+        app.toggle_mode();
+
+        key_frame(&mut app, &ctx, vec![egui::Event::Cut]);
+        assert_eq!(cue_names(&app), ["A", "B"]);
+        key_frame(&mut app, &ctx, vec![egui::Event::Copy]);
+        assert!(app.clipboard.is_some());
+        key_frame(&mut app, &ctx, vec![egui::Event::Paste("1 A".to_string())]);
+        assert_eq!(cue_names(&app), ["A", "B"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasting_with_nothing_selected_adds_to_the_end() {
+        let (mut app, dir) = app_with_named_cues("paste-end", &["A"]);
+        app.select_cue(app.session.controller.cues()[0].id);
+
+        // Cutting the only cue leaves nothing selected and nothing to right-click.
+        app.cut_selected(&egui::Context::default());
+        assert!(app.session.controller.cues().is_empty());
+        assert_eq!(app.selected, None);
+
+        app.paste_below_selection();
+        assert_eq!(cue_names(&app), ["A"]);
+        assert_eq!(app.selected, Some(app.session.controller.cues()[0].id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_a_cue_down_drops_it_where_it_is_let_go() {
+        let (mut app, dir) = app_with_named_cues("drag-down", &["A", "B", "C", "D"]);
+        app.session.controller.save_as(dir.join("show")).unwrap();
+
+        drag_row(&mut app, "A", between("C", "D"));
+
+        assert_eq!(cue_names(&app), ["B", "C", "A", "D"]);
+        let moved = app.session.controller.cues()[2].id;
+        assert_eq!(app.selected, Some(moved), "the dropped cue is selected");
+        assert_eq!(app.session.controller.playhead(), 2);
+        assert!(app.session.controller.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragging_a_cue_up_drops_it_where_it_is_let_go() {
+        let (mut app, dir) = app_with_named_cues("drag-up", &["A", "B", "C", "D"]);
+
+        drag_row(&mut app, "D", between("A", "B"));
+
+        assert_eq!(cue_names(&app), ["A", "D", "B", "C"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_let_go_below_the_list_goes_to_the_end() {
+        let (mut app, dir) = app_with_named_cues("drag-end", &["A", "B", "C"]);
+
+        drag_row(&mut app, "A", |shapes| {
+            text_centre(shapes, "C") + egui::vec2(0.0, 40.0)
+        });
+
+        assert_eq!(cue_names(&app), ["B", "C", "A"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn show_mode_does_not_let_cues_be_dragged() {
+        let (mut app, dir) = app_with_named_cues("drag-locked", &["A", "B", "C"]);
+        app.toggle_mode();
+
+        drag_row(&mut app, "A", between("B", "C"));
+
+        assert_eq!(cue_names(&app), ["A", "B", "C"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pressing on a cue's name once started a text selection that swallowed the click, so
+    /// only the empty part of a row selected it. Now rows also sense drags, and a press and
+    /// release in place must still be a click.
+    #[test]
+    fn clicking_a_cue_name_selects_its_row() {
+        let (mut app, dir) = app_with_named_cues("drag-click", &["A", "B", "C"]);
+        let ctx = egui::Context::default();
+        let mut frame = 0;
+        let shapes = settled_cue_list(&mut app, &ctx, &mut frame);
+        let pos = text_centre(&shapes, "B");
+
+        click(
+            &mut app,
+            &ctx,
+            &mut frame,
+            pos,
+            egui::PointerButton::Primary,
+        );
+
+        assert_eq!(app.selected, Some(app.session.controller.cues()[1].id));
+        assert_eq!(cue_names(&app), ["A", "B", "C"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_fires_the_highlighted_cue_after_it_is_moved_with_the_keyboard() {
+        let (mut app, dir) = app_with_named_cues("reorder-playhead", &["A", "B", "C"]);
+        app.select_cue(app.session.controller.cues()[0].id);
+
+        app.reorder_selection(1);
+
+        assert_eq!(cue_names(&app), ["B", "A", "C"]);
+        assert_eq!(
+            app.session.controller.playhead_cue().map(|cue| cue.id),
+            app.selected,
+            "the playhead stays on the moved cue"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moving_a_cue_before_a_position_counts_from_the_list_as_it_stands() {
+        let (mut app, dir) = app_with_named_cues("move-before", &["A", "B", "C", "D"]);
+        let id = |app: &QuegoApp, name: &str| {
+            app.session
+                .controller
+                .cues()
+                .iter()
+                .find(|cue| cue.name == name)
+                .unwrap()
+                .id
+        };
+
+        app.move_cue_before(id(&app, "A"), 3);
+        assert_eq!(cue_names(&app), ["B", "C", "A", "D"]);
+        app.move_cue_before(id(&app, "D"), 0);
+        assert_eq!(cue_names(&app), ["D", "B", "C", "A"]);
+        app.move_cue_before(id(&app, "B"), 4);
+        assert_eq!(
+            cue_names(&app),
+            ["D", "C", "A", "B"],
+            "the cue count is the end"
+        );
+
+        // Dropped just above or just below itself, a cue stays put.
+        app.move_cue_before(id(&app, "C"), 1);
+        app.move_cue_before(id(&app, "C"), 2);
+        assert_eq!(cue_names(&app), ["D", "C", "A", "B"]);
+
+        app.toggle_mode();
+        app.move_cue_before(id(&app, "A"), 0);
+        assert_eq!(
+            cue_names(&app),
+            ["D", "C", "A", "B"],
+            "show mode locks the order"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

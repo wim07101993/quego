@@ -14,6 +14,9 @@ path = "src/main.rs"
 [features]
 default = []
 jack = ["quego-app/jack"]
+pipewire = ["quego-app/pipewire"]
+pulseaudio = ["quego-app/pulseaudio"]
+realtime = ["quego-app/realtime"]
 opus = ["quego-app/opus"]
 
 [dependencies]
@@ -21,7 +24,6 @@ quego-core.workspace = true
 quego-app.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-log.workspace = true
 eframe = "0.35"
 egui = "0.35"
 egui_extras = "0.35"

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
-use crate::audio::render::{MAX_VOICES, Renderer};
+use crate::audio::render::{MAX_VOICES, Renderer, Retired};
 use crate::audio::voice::Voice;
 use crate::backend::{AudioBackend, AudioStream, RendererFactory, StreamInfo, StreamRequest};
 use crate::error::{Error, Result};
@@ -44,8 +44,8 @@ pub struct EngineShared {
     dropped_voices: AtomicU64,
     errors: AtomicU64,
     frames_rendered: AtomicU64,
-    sample_rate: AtomicU32,
-    channels: AtomicU32,
+    sample_rate: u32,
+    channels: u16,
 }
 
 impl EngineShared {
@@ -59,19 +59,19 @@ impl EngineShared {
             dropped_voices: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             frames_rendered: AtomicU64::new(0),
-            sample_rate: AtomicU32::new(sample_rate),
-            channels: AtomicU32::new(channels as u32),
+            sample_rate,
+            channels,
         }
     }
 
     /// Engine sample rate.
     pub fn sample_rate(&self) -> u32 {
-        self.sample_rate.load(Ordering::Relaxed)
+        self.sample_rate
     }
 
     /// Output channel count.
     pub fn channels(&self) -> u16 {
-        self.channels.load(Ordering::Relaxed) as u16
+        self.channels
     }
 
     /// Number of voices currently occupying slots.
@@ -223,7 +223,7 @@ pub struct Engine {
     commands: Sender<EngineCommand>,
     /// Finished voices come back here to be dropped off the audio thread, so that freeing
     /// a clip reference never happens inside the callback.
-    retired: Receiver<Voice>,
+    retired: Receiver<Retired>,
     shared: Arc<EngineShared>,
 }
 
@@ -315,16 +315,12 @@ impl Engine {
         }
     }
 
-    /// Drop any voices the audio thread has finished with.
+    /// Take back everything the audio thread has finished with.
     ///
-    /// Called from the control thread once per UI frame. This is what keeps deallocation
-    /// out of the realtime callback.
-    pub fn collect_retired(&self) -> usize {
-        let mut count = 0;
-        while self.retired.try_recv().is_ok() {
-            count += 1;
-        }
-        count
+    /// Called from the control thread once per UI frame. Dropping what this returns there,
+    /// rather than in the realtime callback, is what keeps deallocation off the audio thread.
+    pub fn collect_retired(&self) -> Vec<Retired> {
+        self.retired.try_iter().collect()
     }
 
     /// Pause the underlying stream. Playback positions are held.

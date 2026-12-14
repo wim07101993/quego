@@ -31,3 +31,8 @@ lto = "thin"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Decoding and resampling run in quego-core, including the decoder and resampler code it
+# instantiates from Symphonia and Rubato. Unoptimised, a song took five times as long to load.
+[profile.dev.package.quego-core]
+opt-level = 2

@@ -53,7 +53,9 @@ fn tone_ratio(samples: &[f32], rate: u32, frequency: f64) -> f64 {
 }
 
 /// Decode a fixture at its native rate and assert it really is the reference tone.
-fn assert_decodes_the_tone(name: &str) {
+///
+/// `rate` is the rate the codec decodes at, which is not always the rate that was encoded.
+fn assert_decodes_the_tone(name: &str, rate: u32) {
     let path = fixture(name);
     assert!(path.exists(), "missing fixture {}", path.display());
 
@@ -62,12 +64,12 @@ fn assert_decodes_the_tone(name: &str) {
     let clip = load_clip(&path, 0).unwrap_or_else(|e| panic!("{name} should decode: {e}"));
 
     assert_eq!(clip.channels, 1, "{name}: expected mono");
-    assert_eq!(clip.sample_rate, FIXTURE_RATE, "{name}: wrong sample rate");
+    assert_eq!(clip.sample_rate, rate, "{name}: wrong sample rate");
     assert!(!clip.was_resampled(), "{name}: should not have resampled");
 
     // Lossy encoders bracket the audio with delay and padding, so allow generous slack
     // around the nominal length rather than pinning an exact frame count.
-    let expected = (FIXTURE_SECONDS * FIXTURE_RATE as f64) as usize;
+    let expected = (FIXTURE_SECONDS * rate as f64) as usize;
     assert!(
         clip.frames >= expected / 2 && clip.frames <= expected * 2,
         "{name}: expected about {expected} frames, got {}",
@@ -83,17 +85,17 @@ fn assert_decodes_the_tone(name: &str) {
 
 #[test]
 fn decodes_flac() {
-    assert_decodes_the_tone("tone.flac");
+    assert_decodes_the_tone("tone.flac", FIXTURE_RATE);
 }
 
 #[test]
 fn decodes_mp3() {
-    assert_decodes_the_tone("tone.mp3");
+    assert_decodes_the_tone("tone.mp3", FIXTURE_RATE);
 }
 
 #[test]
 fn decodes_ogg_vorbis() {
-    assert_decodes_the_tone("tone.ogg");
+    assert_decodes_the_tone("tone.ogg", FIXTURE_RATE);
 }
 
 #[test]
@@ -145,24 +147,8 @@ fn the_advertised_extensions_match_what_decodes() {
 #[cfg(feature = "opus")]
 #[test]
 fn decodes_opus() {
-    let path = fixture("tone.opus");
-    let clip = load_clip(&path, 0).expect("opus should decode");
-    assert_eq!(clip.channels, 1);
     // Opus always decodes at 48 kHz regardless of what went in.
-    assert_eq!(clip.sample_rate, 48_000);
-
-    let expected = (FIXTURE_SECONDS * 48_000.0) as usize;
-    assert!(
-        clip.frames >= expected / 2 && clip.frames <= expected * 2,
-        "expected about {expected} frames, got {}",
-        clip.frames
-    );
-
-    let ratio = tone_ratio(&clip.samples, clip.sample_rate, TONE_HZ);
-    assert!(
-        ratio > 0.5,
-        "opus did not decode the tone (ratio {ratio:.3})"
-    );
+    assert_decodes_the_tone("tone.opus", 48_000);
 }
 
 /// Without the feature, an Opus file must say what to do about it rather than reporting a
@@ -187,9 +173,7 @@ fn opus_without_the_feature_explains_itself() {
 /// still play — operators rename files, and a wrong suffix should not lose a cue mid-show.
 #[test]
 fn decodes_a_file_with_the_wrong_extension() {
-    let dir = std::env::temp_dir().join("quego-formats-mislabelled");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = quego_test_support::empty_temp_dir("quego-formats-mislabelled");
 
     let liar = dir.join("actually-flac.wav");
     std::fs::copy(fixture("tone.flac"), &liar).unwrap();

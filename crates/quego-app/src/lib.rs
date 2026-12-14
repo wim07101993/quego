@@ -1,8 +1,8 @@
 //! Shared application layer for Quego's frontends.
 //!
-//! Command-line parsing, backend selection, logging setup and session bootstrap live here
-//! so that the graphical and terminal frontends behave identically and differ only in how
-//! they draw. A new frontend needs a `main` that calls [`Session::start`] and a render loop.
+//! Command-line parsing, backend selection, logging setup and session bootstrap live here,
+//! apart from the drawing, so that any frontend behaves the same way. A new frontend needs a
+//! `main` that calls [`Session::start`] and a render loop.
 
 #![warn(missing_docs)]
 
@@ -110,14 +110,8 @@ pub struct SessionArgs {
     pub log_file: Option<PathBuf>,
 }
 
-/// Set up logging.
-///
-/// `default_log_file` is used when the user did not name one; pass `Some` for terminal
-/// frontends, where log lines written to stderr would scribble over the interface.
-pub fn init_logging(
-    args: &SessionArgs,
-    default_log_file: Option<PathBuf>,
-) -> Result<Option<PathBuf>> {
+/// Set up logging: to the `--log-file` when one is given, otherwise to stderr.
+pub fn init_logging(args: &SessionArgs) -> Result<Option<PathBuf>> {
     let level = match args.verbose {
         0 => log::LevelFilter::Warn,
         1 => log::LevelFilter::Info,
@@ -130,7 +124,7 @@ pub fn init_logging(
     // RUST_LOG still wins, so a user can ask for detail from one module.
     builder.parse_default_env();
 
-    let path = args.log_file.clone().or(default_log_file);
+    let path = args.log_file.clone();
     match &path {
         Some(path) => {
             let file = std::fs::OpenOptions::new()
@@ -228,14 +222,17 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
-    /// Load the show, open the audio device and preload cue audio.
+    /// Load the show, open the audio device and start decoding cue audio.
+    ///
+    /// Decoding runs in the background and is still going when this returns; the controller
+    /// reports when it is done.
     ///
     /// A device that cannot be opened is reported but not fatal: the session still runs so
     /// that the show can be edited and a different device chosen. That matters in a
     /// theatre, where discovering the interface is unplugged should not also mean losing
     /// access to the cue list.
-    pub fn start(args: &SessionArgs, default_log_file: Option<PathBuf>) -> Result<Self> {
-        let log_path = init_logging(args, default_log_file)?;
+    pub fn start(args: &SessionArgs) -> Result<Self> {
+        let log_path = init_logging(args)?;
         let backend = args.audio.backend();
 
         let mut controller = match &args.show {
@@ -265,29 +262,8 @@ impl Session {
             }
         }
 
-        // Decode everything now rather than mid-show.
-        let report = controller.preload_all();
-        if report.loaded > 0 {
-            controller.notify(
-                NoticeLevel::Info,
-                format!(
-                    "Loaded {} cue{} ({:.1} MB of audio)",
-                    report.loaded,
-                    if report.loaded == 1 { "" } else { "s" },
-                    report.memory_bytes as f64 / (1024.0 * 1024.0)
-                ),
-            );
-        }
-        if !report.is_complete() {
-            controller.notify(
-                NoticeLevel::Warning,
-                format!(
-                    "{} cue{} could not be loaded",
-                    report.failed.len(),
-                    if report.failed.len() == 1 { "" } else { "s" }
-                ),
-            );
-        }
+        // Opening the device has already started this; without one, nothing has.
+        controller.load_audio_in_background();
 
         Ok(Self {
             controller,
@@ -336,29 +312,35 @@ impl Session {
     }
 }
 
-/// Suggested log file location for terminal frontends.
-pub fn default_log_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("{name}.log"))
-}
-
 /// Load a show for a frontend's "open" action, reporting failure through the controller.
 pub fn open_show_into(controller: &mut Controller, path: &Path) -> bool {
     match Show::load(path) {
         Ok(show) => {
             controller.load_show(show, Some(path.to_path_buf()));
-            let report = controller.preload_all();
-            if !report.is_complete() {
-                controller.notify(
-                    NoticeLevel::Warning,
-                    format!("{} cue(s) could not be loaded", report.failed.len()),
-                );
-            }
+            controller.load_audio_in_background();
             controller.notify(NoticeLevel::Info, format!("Opened {}", path.display()));
             true
         }
         Err(error) => {
             controller.notify(NoticeLevel::Error, format!("{}: {error}", path.display()));
             false
+        }
+    }
+}
+
+/// How far the output meters fall back per redraw. Chosen so a peak stays readable for a
+/// moment without lagging behind the audio.
+const METER_DECAY: f32 = 0.82;
+
+/// Move the displayed meters to the latest peaks: up at once, back down gradually.
+///
+/// Called once per redraw. A change in channel count starts the meters afresh.
+pub fn decay_meters(meters: &mut Vec<f32>, peaks: &[f32]) {
+    if meters.len() != peaks.len() {
+        *meters = peaks.to_vec();
+    } else {
+        for (meter, peak) in meters.iter_mut().zip(peaks) {
+            *meter = (*meter * METER_DECAY).max(*peak);
         }
     }
 }
@@ -470,7 +452,7 @@ mod tests {
     #[test]
     fn a_session_starts_silently_with_no_audio() {
         let args = parse(&["--backend", "null", "--no-audio"]);
-        let session = Session::start(&args, None).unwrap();
+        let session = Session::start(&args).unwrap();
         assert!(!session.controller.is_running());
         assert_eq!(session.audio_summary(), "no audio device");
         assert!(
@@ -492,7 +474,7 @@ mod tests {
             "--sample-rate",
             "44100",
         ]);
-        let mut session = Session::start(&args, None).unwrap();
+        let mut session = Session::start(&args).unwrap();
         assert!(session.controller.is_running());
         assert!(!session.audio_failed);
         assert_eq!(session.controller.output_channels(), 6);
@@ -509,7 +491,7 @@ mod tests {
     #[test]
     fn a_missing_show_file_is_an_error_with_context() {
         let args = parse(&["/nonexistent/quego/nope.quego", "--backend", "null"]);
-        let error = Session::start(&args, None).unwrap_err();
+        let error = Session::start(&args).unwrap_err();
         let message = format!("{error:#}");
         assert!(
             message.contains("nope.quego"),
@@ -530,11 +512,5 @@ mod tests {
                 .iter()
                 .any(|n| n.level == NoticeLevel::Error)
         );
-    }
-
-    #[test]
-    fn default_log_path_is_named_after_the_frontend() {
-        let path = default_log_path("quego-tui");
-        assert!(path.to_string_lossy().ends_with("quego-tui.log"));
     }
 }

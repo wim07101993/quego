@@ -1,22 +1,21 @@
 //! The session controller: one object a frontend drives to run a show.
 //!
 //! It owns the show document, the decoded clip cache, the playhead and the audio engine,
-//! and it is the only thing a user interface needs to talk to. Both the graphical and the
-//! terminal frontend call exactly these methods.
+//! and it is the only thing a user interface needs to talk to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::audio::clip::AudioClip;
 use crate::audio::decode::{load_clip, supported_extensions};
+use crate::audio::loader::{ClipLoader, LoadedFile};
+use crate::audio::render::{MAX_VOICES, Retired};
 use crate::backend::{AudioBackend, StreamInfo, StreamRequest};
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::protocol::{EngineCommand, EngineStatus, PlaybackId, VoiceStatus};
-use crate::show::{
-    ContinueMode, ControlAction, ControlCue, Cue, CueId, FadeSpec, LoopMode, SHOW_EXTENSION, Show,
-};
+use crate::show::{ContinueMode, ControlAction, ControlCue, Cue, CueId, FadeSpec, LoopMode, Show};
 use crate::units::{MAX_FADER_DB, MIN_FADER_DB, db_to_gain};
 
 /// How many notices to keep for display.
@@ -83,7 +82,7 @@ struct PendingFollow {
 }
 
 /// A control cue waiting out its pre-wait before it acts.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct PendingControl {
     /// The control cue itself, re-read when it comes due so edits in between are honoured.
     cue_id: CueId,
@@ -99,24 +98,6 @@ struct PendingControl {
 /// A show with a genuine eight-deep chain does not exist; a show where cue A starts cue B
 /// which starts cue A does, and it must not lock up the control thread.
 const MAX_CONTROL_DEPTH: usize = 8;
-
-/// Outcome of preloading a show's audio.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct PreloadReport {
-    /// Number of cues whose audio is ready.
-    pub loaded: usize,
-    /// Cues that failed, with the reason.
-    pub failed: Vec<(CueId, String)>,
-    /// Total decoded audio held in memory, in bytes.
-    pub memory_bytes: usize,
-}
-
-impl PreloadReport {
-    /// True when every cue loaded.
-    pub fn is_complete(&self) -> bool {
-        self.failed.is_empty()
-    }
-}
 
 /// What a normalisation pass aims for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -191,8 +172,10 @@ pub struct Controller {
     engine: Option<Engine>,
     /// Decoded audio, keyed by resolved path, shared with the audio thread.
     clips: HashMap<PathBuf, Arc<AudioClip>>,
-    /// Sample rate the cached clips were converted to.
-    clip_rate: u32,
+    /// Decodes cue audio away from the thread driving the controller.
+    loader: ClipLoader,
+    /// Files handed to the loader that have not come back yet.
+    loading: HashSet<PathBuf>,
     /// Why a cue's audio could not be loaded.
     load_errors: HashMap<CueId, String>,
     playhead: usize,
@@ -225,7 +208,8 @@ impl Controller {
             dirty: false,
             engine: None,
             clips: HashMap::new(),
-            clip_rate: 0,
+            loader: ClipLoader::new(),
+            loading: HashSet::new(),
             load_errors: HashMap::new(),
             playhead: 0,
             playbacks: Vec::new(),
@@ -290,15 +274,7 @@ impl Controller {
 
     /// Replace the session with an empty show.
     pub fn new_show(&mut self) {
-        self.stop_all(FadeSpec::instant());
-        self.show = Show::new();
-        self.show_path = None;
-        self.dirty = false;
-        self.clips.clear();
-        self.load_errors.clear();
-        self.playhead = 0;
-        self.pending.clear();
-        self.pending_controls.clear();
+        self.load_show(Show::new(), None);
     }
 
     /// Replace the session with `show`.
@@ -308,13 +284,11 @@ impl Controller {
         self.show_path = path;
         self.dirty = false;
         self.clips.clear();
+        // Whatever the last show was still decoding is of no use to this one.
+        self.loader.cancel_all();
+        self.loading.clear();
         self.load_errors.clear();
         self.playhead = 0;
-        self.pending.clear();
-        self.pending_controls.clear();
-        if let Some(rate) = self.engine.as_ref().map(|e| e.sample_rate()) {
-            self.clip_rate = rate;
-        }
         self.apply_master_gain();
     }
 
@@ -354,11 +328,6 @@ impl Controller {
         Ok(())
     }
 
-    /// The canonical file extension for shows, for file dialogs.
-    pub fn show_extension() -> &'static str {
-        SHOW_EXTENSION
-    }
-
     /// The audio file extensions a cue can be built from, for file dialogs.
     ///
     /// Only a hint for the picker: the decoder sniffs the file's contents, so a file whose
@@ -383,7 +352,7 @@ impl Controller {
     pub fn add_cue(&mut self, cue: Cue) -> CueId {
         self.dirty = true;
         let id = self.show.push_cue(cue);
-        let _ = self.preload_cue(id);
+        self.start_loading_audio(id);
         id
     }
 
@@ -394,11 +363,53 @@ impl Controller {
         self.add_cue(Cue::audio(stored))
     }
 
+    /// Point an audio cue at another file, or at the same file after it changed on disk, and
+    /// load it afresh.
+    ///
+    /// Everything set on the cue stays, its trim points included. Its name follows the file
+    /// only while it is still the name the old file gave it; a name the operator typed is
+    /// kept. Returns false for a cue that is not an audio cue.
+    pub fn replace_audio_file(&mut self, id: CueId, path: impl AsRef<Path>) -> bool {
+        let stored = Show::relativize_path(self.show_path.as_deref(), path.as_ref());
+        let Some(index) = self.show.index_of(id) else {
+            return false;
+        };
+        let cue = &mut self.show.cues[index];
+        let Some(old_path) = cue.path().map(Path::to_path_buf) else {
+            return false;
+        };
+        let file_name = |path: &Path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        };
+        if file_name(&old_path).is_some_and(|old| cue.name == old)
+            && let Some(new) = file_name(&stored)
+        {
+            cue.name = new;
+        }
+        if let Some(audio) = cue.audio_params_mut() {
+            audio.path = stored;
+        }
+        self.dirty = true;
+
+        // The file is read again even when the path has not changed: then it is the file
+        // itself that changed, and the decoded copy is out of date for every cue using it.
+        if let Some(resolved) = self.resolved_path(id) {
+            self.clips.remove(&resolved);
+            for user in self.cues_using(&resolved) {
+                self.load_errors.remove(&user);
+            }
+        }
+        self.start_loading_audio(id);
+        self.prune_clips();
+        true
+    }
+
     /// Insert a cue at `index`.
     pub fn insert_cue(&mut self, index: usize, cue: Cue) -> CueId {
         self.dirty = true;
         let id = self.show.insert_cue(index, cue);
-        let _ = self.preload_cue(id);
+        self.start_loading_audio(id);
         id
     }
 
@@ -409,6 +420,44 @@ impl Controller {
         copy.id = CueId::new();
         copy.number = String::new();
         Some(self.insert_cue(index + 1, copy))
+    }
+
+    /// A copy of a cue, to paste later into this show or another one.
+    ///
+    /// Its audio path is made absolute, because the show it is pasted into may be saved in a
+    /// different folder.
+    pub fn copy_cue(&self, id: CueId) -> Option<Cue> {
+        let mut copy = self.show.cue(id)?.clone();
+        if let Some(path) = self.resolved_path(id)
+            && let Some(audio) = copy.audio_params_mut()
+        {
+            audio.path = path;
+        }
+        Some(copy)
+    }
+
+    /// Insert a cue from [`Controller::copy_cue`] at `index`.
+    ///
+    /// The cue keeps its identity when nothing in the show has it any more, so cutting and
+    /// pasting moves a cue without breaking the control cues aimed at it. It keeps its number
+    /// unless another cue has taken it. A paste whose original is still in the show is a new
+    /// cue with the next free number, like a duplicate.
+    pub fn paste_cue(&mut self, index: usize, mut cue: Cue) -> CueId {
+        if self.show.cue(cue.id).is_some() {
+            cue.id = CueId::new();
+        }
+        if self
+            .show
+            .cues
+            .iter()
+            .any(|other| other.number == cue.number)
+        {
+            cue.number = String::new();
+        }
+        if let Some(audio) = cue.audio_params_mut() {
+            audio.path = Show::relativize_path(self.show_path.as_deref(), &audio.path);
+        }
+        self.insert_cue(index.min(self.show.cues.len()), cue)
     }
 
     /// Remove a cue, stopping anything it is currently playing.
@@ -444,7 +493,7 @@ impl Controller {
         let current_path = self.show.cues[index].path().map(|p| p.to_path_buf());
         if previous_path != current_path {
             self.load_errors.remove(&id);
-            let _ = self.preload_cue(id);
+            self.start_loading_audio(id);
         }
         Some(result)
     }
@@ -478,10 +527,33 @@ impl Controller {
         self.load_errors.get(&id).map(String::as_str)
     }
 
+    /// True when a cue cannot do its job: its audio failed to load, or it is a control cue
+    /// aimed at a cue that no longer exists.
+    pub fn is_cue_broken(&self, id: CueId) -> bool {
+        self.cue_error(id).is_some()
+            || self
+                .cue(id)
+                .is_some_and(|cue| self.show.has_missing_target(cue))
+    }
+
+    /// The fade a cue's playbacks stop with: its own fade-out, or instant for a control cue.
+    pub fn cue_fade_out(&self, id: CueId) -> FadeSpec {
+        self.cue(id)
+            .and_then(|cue| cue.audio_params())
+            .map(|audio| audio.fade_out)
+            .unwrap_or_else(FadeSpec::instant)
+    }
+
     /// The decoded audio for a cue, if it is loaded. Frontends use this to draw waveforms.
     pub fn cue_clip(&self, id: CueId) -> Option<&Arc<AudioClip>> {
         let path = self.resolved_path(id)?;
         self.clips.get(&path)
+    }
+
+    /// True while a cue's audio is being decoded in the background.
+    pub fn is_audio_loading(&self, id: CueId) -> bool {
+        self.resolved_path(id)
+            .is_some_and(|path| self.loading.contains(&path))
     }
 
     /// Length of a cue's file in seconds, if its audio is loaded.
@@ -633,16 +705,73 @@ impl Controller {
 
     // -- clip cache -------------------------------------------------------------------
 
-    /// Decode one cue's audio into the cache.
-    pub fn preload_cue(&mut self, id: CueId) -> Result<()> {
-        let Some(path) = self.resolved_path(id) else {
-            return Ok(());
-        };
-        if self.clips.contains_key(&path) {
-            return Ok(());
+    /// Start decoding every cue's audio that is not loaded yet, on background threads.
+    ///
+    /// Returns at once. [`Controller::tick`] caches each clip as it finishes, and
+    /// [`Controller::audio_files_loading`] says how many files are still to come.
+    pub fn load_audio_in_background(&mut self) {
+        let ids: Vec<CueId> = self.show.cues.iter().map(|cue| cue.id).collect();
+        for id in ids {
+            self.start_loading_audio(id);
         }
-        let rate = self.target_rate();
-        match load_clip(&path, rate) {
+    }
+
+    /// Number of audio files still being decoded.
+    pub fn audio_files_loading(&self) -> usize {
+        self.loading.len()
+    }
+
+    /// Block until every audio file being decoded has finished and been cached.
+    ///
+    /// For callers that need the audio before they can go on, such as tests. A user
+    /// interface should leave this to [`Controller::tick`] and keep drawing.
+    pub fn wait_for_audio(&mut self) {
+        while !self.loading.is_empty() {
+            let Some(file) = self.loader.wait_finished() else {
+                break;
+            };
+            self.take_loaded_file(file);
+        }
+    }
+
+    /// Hand a cue's file to the background decoder, unless it is decoded or on its way.
+    fn start_loading_audio(&mut self, id: CueId) {
+        let Some(path) = self.resolved_path(id) else {
+            return;
+        };
+        if self.clips.contains_key(&path) || self.loading.contains(&path) {
+            return;
+        }
+        self.loader.request(path.clone(), self.target_rate());
+        self.loading.insert(path);
+    }
+
+    /// Take a file back from the background decoder.
+    fn take_loaded_file(&mut self, file: LoadedFile) {
+        self.loading.remove(&file.path);
+        // Every cue using it may have been removed meanwhile, or a GO may have needed it
+        // before it was done and decoded it itself.
+        if !self.cues_using(&file.path).is_empty() && !self.clips.contains_key(&file.path) {
+            let rate = self.target_rate();
+            if file.rate == rate {
+                let _ = self.store_decode_result(&file.path, file.result);
+            } else {
+                // The device changed rate while this was decoding, and the clip would play
+                // at the wrong speed.
+                self.loader.request(file.path.clone(), rate);
+                self.loading.insert(file.path);
+            }
+        }
+        if self.loading.is_empty() {
+            self.report_loaded_audio();
+        }
+    }
+
+    /// Cache a decoded clip for every cue using `path`, or mark those cues broken with the
+    /// reason it would not decode.
+    fn store_decode_result(&mut self, path: &Path, result: Result<AudioClip>) -> Result<()> {
+        let users = self.cues_using(path);
+        match result {
             Ok(clip) => {
                 if clip.was_resampled() {
                     self.notify(
@@ -655,31 +784,64 @@ impl Controller {
                         ),
                     );
                 }
-                self.clips.insert(path, Arc::new(clip));
-                self.load_errors.remove(&id);
+                self.clips.insert(path.to_path_buf(), Arc::new(clip));
+                for id in users {
+                    self.load_errors.remove(&id);
+                }
                 Ok(())
             }
             Err(error) => {
                 let message = error.to_string();
-                self.load_errors.insert(id, message.clone());
+                for id in users {
+                    self.load_errors.insert(id, message.clone());
+                }
                 self.notify(NoticeLevel::Error, message);
                 Err(error)
             }
         }
     }
 
-    /// Decode every cue's audio, reporting what succeeded and what did not.
-    pub fn preload_all(&mut self) -> PreloadReport {
-        let ids: Vec<CueId> = self.show.cues.iter().map(|c| c.id).collect();
-        let mut report = PreloadReport::default();
-        for id in ids {
-            match self.preload_cue(id) {
-                Ok(()) => report.loaded += 1,
-                Err(error) => report.failed.push((id, error.to_string())),
-            }
+    /// The cues whose audio file is `path`.
+    fn cues_using(&self, path: &Path) -> Vec<CueId> {
+        self.show
+            .cues
+            .iter()
+            .filter(|cue| {
+                cue.path()
+                    .is_some_and(|own| Show::resolve_path(self.show_path.as_deref(), own) == path)
+            })
+            .map(|cue| cue.id)
+            .collect()
+    }
+
+    /// Tell the operator where the show's audio stands, now the decoder has caught up.
+    fn report_loaded_audio(&mut self) {
+        let ready = self
+            .show
+            .cues
+            .iter()
+            .filter(|cue| self.cue_clip(cue.id).is_some())
+            .count();
+        if ready > 0 {
+            self.notify(
+                NoticeLevel::Info,
+                format!(
+                    "Audio ready for {ready} cue{} ({:.1} MB)",
+                    if ready == 1 { "" } else { "s" },
+                    self.memory_bytes() as f64 / (1024.0 * 1024.0)
+                ),
+            );
         }
-        report.memory_bytes = self.memory_bytes();
-        report
+        let failed = self.load_errors.len();
+        if failed > 0 {
+            self.notify(
+                NoticeLevel::Warning,
+                format!(
+                    "{failed} cue{} could not be loaded",
+                    if failed == 1 { "" } else { "s" }
+                ),
+            );
+        }
     }
 
     /// Drop cached audio no cue refers to any more.
@@ -719,28 +881,25 @@ impl Controller {
         backend: &dyn AudioBackend,
         request: &StreamRequest,
     ) -> Result<()> {
-        self.stop_all(FadeSpec::instant());
         // Drop the old stream before opening the new one, so exclusive devices are free.
-        self.engine = None;
-        self.playbacks.clear();
-        self.pending.clear();
-        self.pending_controls.clear();
-        // The old snapshot describes voices that no longer exist.
-        self.status = EngineStatus::default();
+        self.detach_engine();
 
         let engine = Engine::start(backend, request)?;
         let rate = engine.sample_rate();
         let info = engine.info().clone();
         self.engine = Some(engine);
 
-        if self.clip_rate != rate && !self.clips.is_empty() {
+        // Each clip is checked on its own: some may have been decoded while no device was
+        // open, at the fallback rate, and others for an earlier device.
+        let cached = self.clips.len();
+        self.clips.retain(|_, clip| clip.sample_rate == rate);
+        if self.clips.len() < cached {
             self.notify(
                 NoticeLevel::Info,
                 format!("Device runs at {rate} Hz; re-decoding cue audio"),
             );
-            self.clips.clear();
         }
-        self.clip_rate = rate;
+        self.load_audio_in_background();
         self.apply_master_gain();
         self.notify(NoticeLevel::Info, format!("Audio output: {info}"));
         Ok(())
@@ -751,8 +910,7 @@ impl Controller {
         self.stop_all(FadeSpec::instant());
         self.engine = None;
         self.playbacks.clear();
-        self.pending.clear();
-        self.pending_controls.clear();
+        // The old snapshot describes voices that no longer exist.
         self.status = EngineStatus::default();
     }
 
@@ -785,22 +943,47 @@ impl Controller {
     ///
     /// Frontends call this once per redraw.
     pub fn tick(&mut self) {
+        while let Some(file) = self.loader.try_finished() {
+            self.take_loaded_file(file);
+        }
+
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        engine.collect_retired();
+        let retired = engine.collect_retired();
         self.status = engine.status();
 
+        let mut rejected: Vec<PlaybackId> = Vec::new();
+        let mut retired_ids: Vec<PlaybackId> = Vec::with_capacity(retired.len());
+        for item in &retired {
+            retired_ids.push(item.playback_id());
+            if let Retired::Rejected(spec) = item {
+                rejected.push(spec.playback_id);
+            }
+        }
+        // Freed here, on the control thread, rather than in the audio callback.
+        drop(retired);
+
         // Reconcile our bookkeeping against what the engine reports. A playback we have
-        // never seen may simply not have started yet, so only retire ones that appeared
-        // and then vanished.
+        // never seen may simply not have started yet, so it is only retired once it has
+        // appeared and vanished, or the engine has handed it back: one that starts and ends
+        // between two ticks, or that never got a voice at all, is never seen.
         let mut finished: Vec<PlaybackId> = Vec::new();
         for playback in &mut self.playbacks {
             let present = self.status.voice(playback.playback_id).is_some();
             if present {
                 playback.seen = true;
-            } else if playback.seen {
+            } else if playback.seen || retired_ids.contains(&playback.playback_id) {
                 finished.push(playback.playback_id);
+            }
+        }
+        for id in rejected {
+            if let Some(playback) = self.playbacks.iter().find(|p| p.playback_id == id) {
+                let message = format!(
+                    "Cue {} {} did not play: all {MAX_VOICES} voices are busy",
+                    playback.number, playback.name
+                );
+                self.notify(NoticeLevel::Warning, message);
             }
         }
         if !finished.is_empty() {
@@ -820,14 +1003,8 @@ impl Controller {
         let now = self.status.frames_rendered;
         let due: Vec<PendingControl> = self
             .pending_controls
-            .iter()
-            .filter(|entry| entry.due_frame <= now)
-            .cloned()
+            .extract_if(.., |entry| entry.due_frame <= now)
             .collect();
-        if due.is_empty() {
-            return;
-        }
-        self.pending_controls.retain(|entry| entry.due_frame > now);
 
         for entry in due {
             // Re-read the cue rather than caching its parameters: the operator may have
@@ -861,23 +1038,17 @@ impl Controller {
             }
         }
 
+        // `due_frame` stays unset for as long as an auto-follow is still waiting on its cue.
         let due: Vec<CueId> = self
             .pending
-            .iter()
-            .filter(|entry| entry.waiting_on.is_none() && entry.due_frame.is_some_and(|f| f <= now))
+            .extract_if(.., |entry| entry.due_frame.is_some_and(|f| f <= now))
             .map(|entry| entry.cue_id)
             .collect();
-        if due.is_empty() {
-            return;
-        }
-        self.pending.retain(|entry| {
-            !(entry.waiting_on.is_none() && entry.due_frame.is_some_and(|f| f <= now))
-        });
 
         for cue_id in due {
             if let Some(index) = self.show.index_of(cue_id) {
                 // Follow the chain: the playhead tracks where the show has got to.
-                self.playhead = (index + 1).min(self.show.cues.len());
+                self.playhead = index + 1;
                 if let Err(error) = self.fire(cue_id) {
                     self.notify(NoticeLevel::Error, error.to_string());
                 }
@@ -967,7 +1138,7 @@ impl Controller {
             })?;
 
         let cue_id = self.show.cues[index].id;
-        self.playhead = (index + 1).min(self.show.cues.len());
+        self.playhead = index + 1;
         self.fire(cue_id)
     }
 
@@ -996,14 +1167,14 @@ impl Controller {
             number: number.clone(),
             message,
         };
+        let continue_mode = cue.continue_mode;
+        let pre_wait = cue.pre_wait.max(0.0);
+        let post_wait = cue.post_wait.max(0.0);
 
         // Control cues never reach the engine, so they are handled before anything asks
         // about sample rates or audio files.
         if let Some(control) = cue.control_params() {
             let control = control.clone();
-            let continue_mode = cue.continue_mode;
-            let pre_wait = cue.pre_wait.max(0.0);
-            let post_wait = cue.post_wait.max(0.0);
             return self
                 .fire_control(id, control, continue_mode, pre_wait, post_wait, depth)
                 .map(|()| None);
@@ -1013,9 +1184,6 @@ impl Controller {
             .audio_params()
             .ok_or_else(|| not_playable("cue has no audio".to_string()))?
             .clone();
-        let continue_mode = cue.continue_mode;
-        let pre_wait = cue.pre_wait.max(0.0);
-        let post_wait = cue.post_wait.max(0.0);
 
         let rate = self.sample_rate();
         if rate == 0 {
@@ -1023,13 +1191,15 @@ impl Controller {
         }
         let dest_channels = self.output_channels() as usize;
 
-        // Make sure the audio is in the cache. This decodes synchronously on first use;
-        // `preload_all` exists so that never happens mid-show.
+        // A cue fired before the background decoder has got to it is decoded here and now.
+        // That holds up the caller for as long as the decode takes, which is why audio is
+        // loaded as soon as a cue is added or a show is opened.
         let path = self
             .resolved_path(id)
             .ok_or_else(|| not_playable("cue has no file".to_string()))?;
         if !self.clips.contains_key(&path) {
-            self.preload_cue(id)?;
+            let decoded = load_clip(&path, rate);
+            self.store_decode_result(&path, decoded)?;
         }
         let clip = Arc::clone(
             self.clips
@@ -1037,11 +1207,9 @@ impl Controller {
                 .ok_or_else(|| not_playable("audio is not loaded".to_string()))?,
         );
 
-        let start_frame = clip.frame_at(audio.start);
-        let end_frame = match audio.end {
-            Some(end) => clip.frame_at(end),
-            None => clip.frames,
-        };
+        let (start_frame, end_frame) = self
+            .cue_frame_range(id)
+            .ok_or_else(|| not_playable("audio is not loaded".to_string()))?;
         if start_frame >= end_frame {
             return Err(not_playable(
                 "the start point is at or after the end point".to_string(),
@@ -1074,7 +1242,7 @@ impl Controller {
             seen: false,
         });
 
-        self.schedule_follow(id, continue_mode, playback_id, post_wait, rate);
+        self.schedule_follow(id, continue_mode, Some(playback_id), post_wait, rate);
         Ok(Some(playback_id))
     }
 
@@ -1105,13 +1273,7 @@ impl Controller {
             self.run_control(id, &control, depth);
         }
 
-        // A control cue finishes the instant it runs, so "follow when it ends" and "continue
-        // straight away" mean the same thing here.
-        let mode = match continue_mode {
-            ContinueMode::AutoFollow => ContinueMode::AutoContinue,
-            other => other,
-        };
-        self.schedule_control_follow(id, mode, post_wait, rate);
+        self.schedule_follow(id, continue_mode, None, post_wait, rate);
         Ok(())
     }
 
@@ -1211,42 +1373,20 @@ impl Controller {
             .collect()
     }
 
-    /// Queue the follow-on for a control cue, which has no playback to wait on.
-    fn schedule_control_follow(
-        &mut self,
-        cue_id: CueId,
-        mode: ContinueMode,
-        post_wait: f64,
-        rate: u32,
-    ) {
-        if matches!(mode, ContinueMode::Stop) {
-            return;
-        }
-        let Some(index) = self.show.index_of(cue_id) else {
-            return;
-        };
-        let Some(next) = self.show.cues[index + 1..].iter().find(|cue| cue.armed) else {
-            return;
-        };
-        let post_wait_frames = (post_wait * rate as f64).round() as u64;
-        self.pending.push(PendingFollow {
-            cue_id: next.id,
-            post_wait_frames,
-            waiting_on: None,
-            due_frame: Some(self.status.frames_rendered + post_wait_frames),
-        });
-    }
-
     /// Queue the follow-on for a cue that has just fired.
+    ///
+    /// `playback` is what an auto-follow waits on. A control cue has none: it finishes the
+    /// instant it runs, so for it "follow when it ends" and "continue straight away" mean the
+    /// same thing.
     fn schedule_follow(
         &mut self,
         cue_id: CueId,
         mode: ContinueMode,
-        playback_id: PlaybackId,
+        playback: Option<PlaybackId>,
         post_wait: f64,
         rate: u32,
     ) {
-        if matches!(mode, ContinueMode::Stop) {
+        if mode == ContinueMode::Stop {
             return;
         }
         let Some(index) = self.show.index_of(cue_id) else {
@@ -1256,25 +1396,19 @@ impl Controller {
         let Some(next) = self.show.cues[index + 1..].iter().find(|cue| cue.armed) else {
             return;
         };
-        let next_id = next.id;
         let post_wait_frames = (post_wait * rate as f64).round() as u64;
-
-        let entry = match mode {
-            ContinueMode::Stop => return,
-            ContinueMode::AutoContinue => PendingFollow {
-                cue_id: next_id,
-                post_wait_frames,
-                waiting_on: None,
-                due_frame: Some(self.status.frames_rendered + post_wait_frames),
-            },
-            ContinueMode::AutoFollow => PendingFollow {
-                cue_id: next_id,
-                post_wait_frames,
-                waiting_on: Some(playback_id),
-                due_frame: None,
-            },
+        let waiting_on = match mode {
+            ContinueMode::AutoFollow => playback,
+            _ => None,
         };
-        self.pending.push(entry);
+        self.pending.push(PendingFollow {
+            cue_id: next.id,
+            post_wait_frames,
+            waiting_on,
+            due_frame: waiting_on
+                .is_none()
+                .then(|| self.status.frames_rendered + post_wait_frames),
+        });
     }
 
     /// Everything currently playing, oldest first.
@@ -1315,10 +1449,7 @@ impl Controller {
             .playbacks
             .iter()
             .find(|p| p.playback_id == id)
-            .and_then(|p| self.show.cue(p.cue_id))
-            .and_then(|cue| cue.audio_params())
-            .map(|audio| audio.fade_out)
-            .unwrap_or_else(FadeSpec::instant);
+            .map_or_else(FadeSpec::instant, |p| self.cue_fade_out(p.cue_id));
         self.send(EngineCommand::Stop { id, fade });
     }
 
@@ -1390,22 +1521,6 @@ impl Controller {
         }
         let frame = (seconds.max(0.0) * rate as f64).round() as usize;
         self.send(EngineCommand::Seek { id, frame });
-    }
-
-    /// Move a playback forward or back from where it is now.
-    ///
-    /// The engine clamps the result to the cue's trimmed region, so scrubbing cannot escape
-    /// the start and end points.
-    pub fn seek_relative(&mut self, id: PlaybackId, seconds: f64) {
-        let rate = self.sample_rate();
-        if rate == 0 {
-            return;
-        }
-        let Some(voice) = self.status.voice(id) else {
-            return;
-        };
-        let current = voice.frame as f64 / rate as f64;
-        self.seek_playback(id, (current + seconds).max(0.0));
     }
 
     /// Change one playback's level without touching the cue.
@@ -1511,10 +1626,7 @@ mod tests {
     use std::time::Duration;
 
     fn workspace(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("quego-controller-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        quego_test_support::empty_temp_dir(&format!("quego-controller-{name}"))
     }
 
     /// A controller with a running null engine and `count` one-second cues.
@@ -1529,6 +1641,7 @@ mod tests {
             write_cue_wav(&path, 1.0);
             controller.add_audio_cue(&path);
         }
+        controller.wait_for_audio();
         (controller, dir)
     }
 
@@ -2317,16 +2430,189 @@ mod tests {
     }
 
     #[test]
-    fn preload_reports_successes_and_failures() {
-        let (mut controller, dir) = session("preload", 2);
-        controller.add_cue(Cue::audio(dir.join("ghost.wav")));
+    fn finished_loading_reports_successes_and_failures() {
+        let (mut controller, dir) = session("load-report", 2);
+        let ghost = controller.add_cue(Cue::audio(dir.join("ghost.wav")));
+        controller.clear_notices();
 
-        let report = controller.preload_all();
-        assert_eq!(report.loaded, 2);
-        assert_eq!(report.failed.len(), 1);
-        assert!(!report.is_complete());
-        assert!(report.memory_bytes > 0);
+        controller.wait_for_audio();
+        assert!(controller.cue_error(ghost).is_some());
+        assert!(controller.memory_bytes() > 0);
+        let texts: Vec<&str> = controller
+            .notices()
+            .iter()
+            .map(|n| n.text.as_str())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Audio ready for 2 cues")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            controller.last_notice().map(|n| (n.level, n.text.as_str())),
+            Some((NoticeLevel::Warning, "1 cue could not be loaded"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adding_a_cue_queues_its_audio_instead_of_decoding_it() {
+        let (mut controller, dir) = session("queued", 0);
+        let path = dir.join("cue.wav");
+        write_cue_wav(&path, 0.2);
+
+        let id = controller.add_audio_cue(&path);
+        assert!(controller.cue_clip(id).is_none(), "nothing decoded yet");
+        assert!(controller.is_audio_loading(id));
+        assert_eq!(controller.audio_files_loading(), 1);
+
+        // The frontend's regular tick picks the clip up once it is ready.
+        assert!(wait_until(&mut controller, |c| c.cue_clip(id).is_some()));
+        assert!(!controller.is_audio_loading(id));
+        assert_eq!(controller.audio_files_loading(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_fired_before_its_audio_is_decoded_still_plays() {
+        let (mut controller, dir) = session("fire-early", 0);
+        let path = dir.join("cue.wav");
+        write_cue_wav(&path, 1.0);
+
+        let id = controller.add_audio_cue(&path);
+        controller.fire(id).unwrap();
+        let decoded = Arc::clone(controller.cue_clip(id).expect("decoded to fire it"));
+        assert!(wait_until(&mut controller, |c| c.is_cue_playing(id)));
+
+        // The background copy arriving later must not replace the one that is playing.
+        controller.wait_for_audio();
+        assert!(Arc::ptr_eq(controller.cue_clip(id).unwrap(), &decoded));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opening_another_show_abandons_the_audio_still_loading() {
+        let (mut controller, dir) = session("abandon", 0);
+        for index in 0..4 {
+            let path = dir.join(format!("cue{index}.wav"));
+            write_cue_wav(&path, 0.5);
+            controller.add_audio_cue(&path);
+        }
+        assert_eq!(controller.audio_files_loading(), 4);
+
+        controller.new_show();
+        assert_eq!(controller.audio_files_loading(), 0);
+        std::thread::sleep(Duration::from_millis(200));
+        controller.tick();
+        assert_eq!(
+            controller.memory_bytes(),
+            0,
+            "the old show's audio is not cached"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_still_decoding_when_the_device_rate_changes_is_decoded_again() {
+        let dir = workspace("rate-mid-decode");
+        let path = dir.join("cue.wav");
+        write_cue_wav(&path, 0.5);
+
+        // No device: the file is sent off to be decoded at the 48 kHz fallback.
+        let mut controller = Controller::new();
+        let id = controller.add_audio_cue(&path);
+        controller
+            .attach_engine(
+                &NullBackend::new(),
+                &StreamRequest::new().with_sample_rate(44_100),
+            )
+            .unwrap();
+
+        controller.wait_for_audio();
+        assert_eq!(controller.cue_clip(id).unwrap().sample_rate, 44_100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cut_and_pasted_cue_keeps_its_identity_and_its_control_cues() {
+        let (mut controller, dir) = session("cut-paste", 3);
+        let moved = controller.cues()[0].id;
+        let stopper = controller.add_cue(Cue::control(ControlAction::Stop, Some(moved)));
+
+        let clipboard = controller.copy_cue(moved).unwrap();
+        controller.remove_cue(moved);
+        assert!(
+            controller.is_cue_broken(stopper),
+            "its target is gone for now"
+        );
+
+        let pasted = controller.paste_cue(2, clipboard);
+        assert_eq!(pasted, moved, "a moved cue is still the same cue");
+        assert_eq!(controller.show().index_of(moved), Some(2));
+        assert_eq!(controller.cue(moved).unwrap().number, "1");
+        assert!(
+            !controller.is_cue_broken(stopper),
+            "the stop cue finds it again"
+        );
+        controller.wait_for_audio();
+        assert!(controller.cue_clip(moved).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_pasted_next_to_its_original_is_a_new_cue() {
+        let (mut controller, dir) = session("copy-paste", 2);
+        let original = controller.cues()[0].id;
+
+        let clipboard = controller.copy_cue(original).unwrap();
+        let first = controller.paste_cue(1, clipboard.clone());
+        let second = controller.paste_cue(99, clipboard);
+
+        assert_ne!(first, original);
+        assert_ne!(second, first, "every paste of a copy is its own cue");
+        assert_eq!(controller.show().index_of(first), Some(1));
+        assert_eq!(
+            controller.show().index_of(second),
+            Some(3),
+            "clamped to the end"
+        );
+        let numbers: Vec<&str> = controller
+            .cues()
+            .iter()
+            .map(|c| c.number.as_str())
+            .collect();
+        assert_eq!(
+            numbers,
+            ["1", "3", "2", "4"],
+            "copies take the next free numbers"
+        );
+        assert_eq!(
+            controller.resolved_path(first),
+            controller.resolved_path(original)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_pasted_into_a_show_in_another_folder_still_finds_its_audio() {
+        let (mut source, dir) = session("paste-across", 1);
+        source.save_as(dir.join("show")).unwrap();
+        let id = source.cues()[0].id;
+        assert!(source.cue(id).unwrap().path().unwrap().is_relative());
+        let clipboard = source.copy_cue(id).unwrap();
+        assert!(clipboard.path().unwrap().is_absolute());
+
+        let elsewhere = workspace("paste-across-target");
+        let mut target = Controller::new();
+        target.save_as(elsewhere.join("other")).unwrap();
+        let pasted = target.paste_cue(0, clipboard);
+
+        assert_eq!(target.resolved_path(pasted), source.resolved_path(id));
+        target.wait_for_audio();
+        assert!(target.cue_error(pasted).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&elsewhere);
     }
 
     #[test]
@@ -2341,6 +2627,7 @@ mod tests {
             .unwrap();
         let first = controller.add_audio_cue(&media);
         let second = controller.add_audio_cue(&media);
+        controller.wait_for_audio();
 
         let before = controller.memory_bytes();
         assert!(before > 0);
@@ -2380,15 +2667,120 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&short);
+        controller.wait_for_audio();
         assert!((controller.cue_file_duration(id).unwrap() - 0.2).abs() < 0.01);
 
         controller.edit_cue(id, |cue| {
             cue.audio_params_mut().unwrap().path = long.clone();
         });
+        controller.wait_for_audio();
         assert!(
             (controller.cue_file_duration(id).unwrap() - 0.8).abs() < 0.01,
             "the new file should be loaded"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_a_cues_file_loads_the_new_one_and_keeps_its_settings() {
+        let (mut controller, dir) = session("replace-file", 0);
+        controller.save_as(dir.join("show")).unwrap();
+        let old = dir.join("take1.wav");
+        let new = dir.join("take2.wav");
+        write_cue_wav(&old, 0.2);
+        write_cue_wav(&new, 0.8);
+        let id = controller.add_audio_cue(&old);
+        controller.edit_cue(id, |cue| {
+            cue.audio_params_mut().unwrap().gain_db = -6.0;
+            cue.continue_mode = ContinueMode::AutoFollow;
+        });
+        controller.wait_for_audio();
+
+        assert!(controller.replace_audio_file(id, &new));
+        controller.wait_for_audio();
+
+        let cue = controller.cue(id).unwrap();
+        assert_eq!(
+            cue.name, "take2",
+            "a name taken from the file follows the file"
+        );
+        assert_eq!(
+            cue.path().unwrap(),
+            Path::new("take2.wav"),
+            "stored relative"
+        );
+        assert_eq!(cue.audio_params().unwrap().gain_db, -6.0);
+        assert_eq!(cue.continue_mode, ContinueMode::AutoFollow);
+        assert!((controller.cue_file_duration(id).unwrap() - 0.8).abs() < 0.01);
+        assert!(controller.is_dirty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_the_operator_typed_survives_a_file_change() {
+        let (mut controller, dir) = session("replace-named", 1);
+        let id = controller.cues()[0].id;
+        controller.edit_cue(id, |cue| cue.name = "Thunder".to_string());
+        let new = dir.join("thunder-v2.wav");
+        write_cue_wav(&new, 0.3);
+
+        controller.replace_audio_file(id, &new);
+        assert_eq!(controller.cue(id).unwrap().name, "Thunder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The case the cache hid: a file overwritten with a new version under the same name
+    /// went on playing the old audio until the program was restarted.
+    #[test]
+    fn picking_the_same_file_again_reads_its_new_contents() {
+        let (mut controller, dir) = session("replace-same", 0);
+        let path = dir.join("song.wav");
+        write_cue_wav(&path, 0.2);
+        let first = controller.add_audio_cue(&path);
+        let second = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
+
+        write_cue_wav(&path, 0.6);
+        controller.load_audio_in_background();
+        controller.wait_for_audio();
+        assert!(
+            (controller.cue_file_duration(first).unwrap() - 0.2).abs() < 0.01,
+            "still the old audio"
+        );
+
+        controller.replace_audio_file(first, &path);
+        controller.wait_for_audio();
+        for id in [first, second] {
+            assert!(
+                (controller.cue_file_duration(id).unwrap() - 0.6).abs() < 0.01,
+                "every cue using the file hears the new version"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_whose_file_went_missing_can_be_pointed_at_a_new_one() {
+        let (mut controller, dir) = session("replace-missing", 0);
+        let id = controller.add_cue(Cue::audio(dir.join("moved-away.wav")));
+        controller.wait_for_audio();
+        assert!(controller.is_cue_broken(id));
+
+        let found = dir.join("found.wav");
+        write_cue_wav(&found, 0.2);
+        controller.replace_audio_file(id, &found);
+        controller.wait_for_audio();
+        assert!(!controller.is_cue_broken(id));
+        assert!(controller.cue_clip(id).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_audio_cues_have_a_file_to_replace() {
+        let (mut controller, dir) = session("replace-control", 0);
+        let id = controller.add_cue(Cue::control(ControlAction::Stop, None));
+        assert!(!controller.replace_audio_file(id, dir.join("any.wav")));
+        assert!(controller.cue(id).unwrap().path().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2404,6 +2796,107 @@ mod tests {
             audio.end = Some(0.75);
         });
         assert!((controller.cue_duration(id).unwrap() - 0.5).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_that_ends_between_ticks_still_triggers_its_follow_on() {
+        let dir = workspace("between-ticks");
+        let mut controller = Controller::new();
+        controller
+            .attach_engine(&NullBackend::new(), &StreamRequest::new())
+            .unwrap();
+        // Far shorter than one 512-frame block, so it starts and ends inside one callback.
+        let blip = dir.join("blip.wav");
+        write_cue_wav(&blip, 0.002);
+        let first = controller.add_audio_cue(&blip);
+        let long = dir.join("long.wav");
+        write_cue_wav(&long, 5.0);
+        let second = controller.add_audio_cue(&long);
+        controller.edit_cue(first, |cue| cue.continue_mode = ContinueMode::AutoFollow);
+
+        controller.fire(first).unwrap();
+        // No ticks while it plays: the status never shows the first playback.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(wait_until(&mut controller, |c| c.is_cue_playing(second)));
+        assert!(
+            controller.playbacks.iter().all(|p| p.cue_id != first),
+            "the finished playback is retired"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cue_refused_for_lack_of_voices_is_retired_and_reported() {
+        let (mut controller, dir) = session("voices-busy", 1);
+        let id = controller.cues()[0].id;
+        for _ in 0..=MAX_VOICES {
+            controller.fire(id).unwrap();
+        }
+        assert!(wait_until(&mut controller, |c| {
+            c.notices()
+                .iter()
+                .any(|notice| notice.text.contains("voices are busy"))
+        }));
+        assert_eq!(controller.playbacks.len(), MAX_VOICES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_decoded_with_no_device_is_redecoded_for_the_next_one() {
+        let dir = workspace("rate-detached");
+        let mut controller = Controller::new();
+        let at_44k = StreamRequest::new().with_sample_rate(44_100);
+        controller
+            .attach_engine(&NullBackend::new(), &at_44k)
+            .unwrap();
+        controller.detach_engine();
+
+        // With no device open, a new cue decodes at the fallback rate.
+        let path = dir.join("cue.wav");
+        write_cue_wav(&path, 0.5);
+        let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
+        assert_eq!(controller.cue_clip(id).unwrap().sample_rate, 48_000);
+
+        // Back on a 44.1 kHz device, a 48 kHz clip would play at the wrong speed. It is
+        // re-decoded as soon as the device opens, rather than at the next GO.
+        controller
+            .attach_engine(&NullBackend::new(), &at_44k)
+            .unwrap();
+        assert!(
+            controller.cue_clip(id).is_none(),
+            "the 48 kHz clip is dropped"
+        );
+        controller.wait_for_audio();
+        assert_eq!(controller.cue_clip(id).unwrap().sample_rate, 44_100);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attaching_at_the_rate_audio_was_decoded_at_keeps_it() {
+        let dir = workspace("rate-matching");
+        let mut controller = Controller::new();
+        let path = dir.join("cue.wav");
+        write_cue_wav(&path, 0.5);
+        let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
+        let decoded = Arc::clone(controller.cue_clip(id).unwrap());
+
+        controller
+            .attach_engine(
+                &NullBackend::new(),
+                &StreamRequest::new().with_sample_rate(48_000),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(controller.cue_clip(id).unwrap(), &decoded));
+        assert!(
+            !controller
+                .notices()
+                .iter()
+                .any(|notice| notice.text.contains("re-decoding")),
+            "nothing needed re-decoding"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2493,6 +2986,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
 
         let levels = controller
             .cue_levels(id)
@@ -2521,6 +3015,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
 
         let outcome = controller
             .normalize_cue(id, NormalizeTarget::Peak(-3.0))
@@ -2552,6 +3047,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
         let before = controller.cue_clip(id).unwrap().peak;
 
         controller
@@ -2583,6 +3079,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
 
         let outcome = controller
             .normalize_cue(id, NormalizeTarget::Rms(0.0))
@@ -2645,6 +3142,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
 
         // The whole file peaks at -6 dB.
         assert!((controller.cue_levels(id).unwrap().peak_db() - -6.0).abs() < 0.3);
@@ -2676,6 +3174,7 @@ mod tests {
             write_level(&path, 0.3, db_to_gain(*level));
             controller.add_audio_cue(&path);
         }
+        controller.wait_for_audio();
 
         let outcomes = controller.normalize_all(NormalizeTarget::Rms(-20.0));
         assert_eq!(outcomes.len(), 3);
@@ -2706,6 +3205,7 @@ mod tests {
             .unwrap();
         let silent_id = controller.add_audio_cue(&silent);
         let missing_id = controller.add_cue(Cue::audio(dir.join("ghost.wav")));
+        controller.wait_for_audio();
 
         assert!(
             controller
@@ -2744,6 +3244,7 @@ mod tests {
             .attach_engine(&NullBackend::new(), &StreamRequest::new())
             .unwrap();
         let id = controller.add_audio_cue(&path);
+        controller.wait_for_audio();
 
         let preview = controller
             .normalize_preview(id, NormalizeTarget::Peak(-10.0))
